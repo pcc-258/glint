@@ -99,6 +99,16 @@ jobs:
             throw
           }
 
+      - name: Static checks on the Swift sources
+        shell: pwsh
+        run: |
+          # Language-independent checks that need no toolchain: brace and delimiter
+          # balance, unterminated strings, stray tabs, unclosed #if blocks, and
+          # presence of every bridge symbol. Not a substitute for a compiler, but
+          # it is what can be verified here.
+          node scripts/check-windows-static.mjs
+          if ($LASTEXITCODE -ne 0) { throw "static checks failed" }
+
       - name: Swift toolchain
         id: toolchain
         shell: pwsh

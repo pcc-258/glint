@@ -37,7 +37,8 @@
     "check:tools": "node scripts/check-tools.mjs",
     "smoke": "node scripts/smoke.mjs",
     "demo": "node scripts/demo.mjs",
-    "test": "node scripts/check-schemas.mjs && node scripts/check-plugin.mjs && node scripts/check-tools.mjs && node scripts/smoke.mjs"
+    "test": "node scripts/check-schemas.mjs && node scripts/check-windows-static.mjs && node scripts/check-plugin.mjs && node scripts/check-tools.mjs && node scripts/smoke.mjs",
+    "check:windows": "node scripts/check-windows-static.mjs"
   },
   "keywords": [
     "dsh",
