@@ -294,7 +294,7 @@ int32_t glint_uia_walk(void* hwnd, int32_t maxElements, int32_t maxDepth,
     }
 
     std::vector<GlintUiaElement> elements;
-    elements.reserve(static_cast<size_t>(std::min(maxElements, 512));
+    elements.reserve(static_cast<size_t>(std::min<int32_t>(maxElements, 512)));
 
     struct Frame { IUIAutomationElement* element; int depth; int parent; };
     std::vector<Frame> stack;
