@@ -56,7 +56,7 @@ if [ "${DSH_CU_SKIP_COMPILE:-0}" != "1" ]; then
     -framework Cocoa -framework CoreGraphics -framework ApplicationServices \
     -framework ScreenCaptureKit -framework QuartzCore -framework ImageIO -framework UniformTypeIdentifiers \
     -o "$BUILD/$EXECUTABLE" \
-    "$NATIVE"/Sources/*.swift
+    $(ls "$NATIVE"/Sources/*.swift "$NATIVE"/Contract/*.swift)
 
   echo "==> staging $APP_NAME.app"
   rm -rf "$STAGE"

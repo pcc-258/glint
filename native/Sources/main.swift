@@ -89,6 +89,7 @@ let methods: [String: DispatchKind] = [
     "scope_windows": .sync(opScopeListWindows),
     "access_grant": .sync(opAccessGrant),
     "access_revoke": .sync(opAccessRevoke),
+    "access_revoke_all": .sync(opAccessRevokeAll),
     "shutdown": .sync { _ in
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { NSApp.terminate(nil) }
         return ["stopping": true]

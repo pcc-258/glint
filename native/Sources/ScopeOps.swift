@@ -13,8 +13,9 @@ func opScopeStatus(_ params: Params) throws -> [String: Any] {
         result["scope"] = scope.json
     }
     result["badges"] = ActivityBadge.shared.activeWindowIds()
-    let grants = AccessRegistry.shared.all()
-    result["authorized_apps"] = AccessRegistry.shared.json(for: grants)
+    // One call reports the whole tier state: machine on/off, per-app grants, where
+    // the file lives. Callers do not have to stitch two shapes together.
+    result["access"] = AccessRegistry.shared.snapshot()
     return result
 }
 

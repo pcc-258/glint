@@ -1,31 +1,56 @@
 import Cocoa
 import Foundation
 
-/// Per-application access grants.
+/// Authorization tiers for computer use.
 ///
-/// Computer use is never blanket-approved. Each application is authorized once,
-/// by name, through a dialog the human must confirm — the same contract a user
-/// expects from a screen-sharing or remote-control permission, and the reason a
-/// stray instruction can't quietly start driving the wrong app.
+/// Three levels, coarsest last. The point of the hierarchy is that a user answers
+/// once at the level they are comfortable with, instead of being interrupted per
+/// application forever:
 ///
-/// Grants live in Application Support rather than UserDefaults so they are easy to
-/// audit, back up, and delete:
-///   ~/Library/Application Support/DSH Computer Use/access.json
+///   none          nothing is authorized; every action asks
+///   app:<id>      one application, granted by a dialog naming it
+///   machine       the whole machine, granted once by a dialog that says so
+///
+/// A stronger grant subsumes weaker ones. `machine` is not a wildcard that silently
+/// appears: it only exists because a human chose it in a dialog that names the
+/// consequence, and it can be revoked to `none` at any time.
+enum AccessTier: String, Codable {
+    case none
+    case app
+    case machine
+}
+
+/// One stored decision.
 struct AccessGrant: Codable {
     var bundleId: String
     var displayName: String
     var grantedAt: Date
     var lastUsedAt: Date?
-    /// Denials are remembered too, so the agent stops asking the human to
-    /// reconsider every single turn.
+    /// A denial is remembered so the agent stops asking the human to reconsider
+    /// every turn. Denials always win over an `app`-level grant.
     var denied: Bool
+}
+
+/// The persistent authorization state.
+///
+/// Lives in Application Support rather than UserDefaults so the whole record is
+/// easy to audit, back up, and delete:
+///   ~/Library/Application Support/DSH Computer Use/access.json
+struct AccessState: Codable {
+    var machine: Bool = false
+    var machineGrantedAt: Date?
+    /// Per-application grants, keyed by bundle id.
+    var apps: [String: AccessGrant] = [:]
+    /// Bumped when the schema changes, so an old file can be migrated rather than
+    /// silently misread.
+    var version: Int = 2
 }
 
 final class AccessRegistry {
     static let shared = AccessRegistry()
 
     private let lock = NSLock()
-    private var grants: [String: AccessGrant] = [:]
+    private var state = AccessState()
     private var loaded = false
 
     private var directory: URL {
@@ -36,14 +61,22 @@ final class AccessRegistry {
 
     private var fileURL: URL { return directory.appendingPathComponent("access.json") }
 
+    var configPath: String { return fileURL.path }
+
+    // MARK: Persistence
+
     private func loadIfNeeded() {
         guard !loaded else { return }
         loaded = true
         guard let data = try? Data(contentsOf: fileURL) else { return }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        if let decoded = try? decoder.decode([String: AccessGrant].self, from: data) {
-            grants = decoded
+        // The v1 file was a bare dictionary of bundle id to grant. Accepting it
+        // means a user's existing per-app approvals survive the upgrade.
+        if let decoded = try? decoder.decode(AccessState.self, from: data) {
+            state = decoded
+        } else if let legacy = try? decoder.decode([String: AccessGrant].self, from: data) {
+            state = AccessState(machine: false, machineGrantedAt: nil, apps: legacy, version: 2)
         }
     }
 
@@ -53,79 +86,110 @@ final class AccessRegistry {
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            let data = try encoder.encode(grants)
-            // 0600: this file is a list of apps an agent may drive.
+            let data = try encoder.encode(state)
             try data.write(to: fileURL, options: .atomic)
+            // 0600: this file decides which applications an agent may drive.
             try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
         } catch {
-            // A failed write must not silently look like success; the caller still
-            // gets a live in-memory grant, and the next launch re-asks.
             writeStderr("access.json write failed: \(error.localizedDescription)\n")
         }
     }
 
     // MARK: Queries
 
-    func grant(for bundleId: String) -> AccessGrant? {
+    /// The effective tier for one application, and whether it is usable now.
+    ///
+    /// Order of precedence: an explicit denial beats everything for that app; the
+    /// machine grant beats a per-app grant; otherwise the per-app grant decides.
+    func tier(for bundleId: String) -> (tier: AccessTier, allowed: Bool) {
         lock.lock(); defer { lock.unlock() }
         loadIfNeeded()
-        return grants[bundleId]
+        if let grant = state.apps[bundleId], grant.denied {
+            return (.none, false)
+        }
+        if state.machine { return (.machine, true) }
+        if let grant = state.apps[bundleId], !grant.denied { return (.app, true) }
+        return (.none, false)
+    }
+
+    func isMachineGranted() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        loadIfNeeded()
+        return state.machine
     }
 
     func isAllowed(_ bundleId: String) -> Bool {
-        guard let grant = grant(for: bundleId) else { return false }
-        return !grant.denied
+        return tier(for: bundleId).allowed
     }
 
     func isDenied(_ bundleId: String) -> Bool {
-        return grant(for: bundleId)?.denied == true
+        lock.lock(); defer { lock.unlock() }
+        loadIfNeeded()
+        return state.apps[bundleId]?.denied == true
     }
 
-    func allow(bundleId: String, displayName: String) {
-        lock.lock()
+    func grant(for bundleId: String) -> AccessGrant? {
+        lock.lock(); defer { lock.unlock() }
         loadIfNeeded()
-        var existing = grants[bundleId] ?? AccessGrant(bundleId: bundleId, displayName: displayName,
-                                                       grantedAt: Date(), lastUsedAt: nil, denied: false)
-        existing.denied = false
-        existing.grantedAt = Date()
-        existing.displayName = displayName
-        grants[bundleId] = existing
-        let snapshot = grants
-        lock.unlock()
-        persistSnapshot(snapshot)
+        return state.apps[bundleId]
     }
 
-    func deny(bundleId: String, displayName: String) {
+    // MARK: Mutations
+
+    func allowApp(bundleId: String, displayName: String) {
         lock.lock()
         loadIfNeeded()
-        grants[bundleId] = AccessGrant(bundleId: bundleId, displayName: displayName,
-                                       grantedAt: Date(), lastUsedAt: nil, denied: true)
-        let snapshot = grants
+        var grant = state.apps[bundleId]
+            ?? AccessGrant(bundleId: bundleId, displayName: displayName,
+                           grantedAt: Date(), lastUsedAt: nil, denied: false)
+        grant.denied = false
+        grant.grantedAt = Date()
+        grant.displayName = displayName
+        state.apps[bundleId] = grant
         lock.unlock()
-        persistSnapshot(snapshot)
+        persist()
     }
 
-    func revoke(bundleId: String) {
+    func denyApp(bundleId: String, displayName: String) {
         lock.lock()
         loadIfNeeded()
-        grants.removeValue(forKey: bundleId)
-        let snapshot = grants
+        state.apps[bundleId] = AccessGrant(bundleId: bundleId, displayName: displayName,
+                                           grantedAt: Date(), lastUsedAt: nil, denied: true)
         lock.unlock()
-        persistSnapshot(snapshot)
+        persist()
+    }
+
+    /// Grant the whole machine. Called only after a dialog that names the level.
+    func allowMachine() {
+        lock.lock()
+        loadIfNeeded()
+        state.machine = true
+        state.machineGrantedAt = Date()
+        lock.unlock()
+        persist()
+    }
+
+    /// Withdraw every grant: machine, per-app approvals, and denials alike.
+    func revokeAll() {
+        lock.lock()
+        loadIfNeeded()
+        state = AccessState()
+        lock.unlock()
+        persist()
+    }
+
+    func revokeApp(bundleId: String) {
+        lock.lock()
+        loadIfNeeded()
+        state.apps.removeValue(forKey: bundleId)
+        lock.unlock()
+        persist()
     }
 
     func touch(bundleId: String) {
         lock.lock()
         loadIfNeeded()
-        grants[bundleId]?.lastUsedAt = Date()
-        let snapshot = grants
-        lock.unlock()
-        persistSnapshot(snapshot)
-    }
-
-    private func persistSnapshot(_ snapshot: [String: AccessGrant]) {
-        lock.lock()
-        grants = snapshot
+        state.apps[bundleId]?.lastUsedAt = Date()
         lock.unlock()
         persist()
     }
@@ -133,12 +197,28 @@ final class AccessRegistry {
     func all() -> [AccessGrant] {
         lock.lock(); defer { lock.unlock() }
         loadIfNeeded()
-        return grants.values.sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
+        return state.apps.values.sorted {
+            $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending
+        }
     }
 
-    func json(for grants: [AccessGrant]) -> [[String: Any]] {
+    // MARK: Reporting
+
+    /// A JSON-safe summary of the whole authorization state.
+    func snapshot() -> [String: Any] {
+        lock.lock(); defer { lock.unlock() }
+        loadIfNeeded()
         let formatter = ISO8601DateFormatter()
-        return grants.map { grant in
+        var result: [String: Any] = [
+            "machine": state.machine,
+            "effective_tier": state.machine ? AccessTier.machine.rawValue : AccessTier.app.rawValue,
+            "config_file": fileURL.path,
+            "version": state.version,
+        ]
+        if let granted = state.machineGrantedAt {
+            result["machine_granted_at"] = formatter.string(from: granted)
+        }
+        result["apps"] = state.apps.values.map { grant -> [String: Any] in
             var entry: [String: Any] = [
                 "bundle_id": grant.bundleId,
                 "name": grant.displayName,
@@ -147,7 +227,8 @@ final class AccessRegistry {
             ]
             if let used = grant.lastUsedAt { entry["last_used_at"] = formatter.string(from: used) }
             return entry
-        }
+        }.sorted { ($0["name"] as? String ?? "") < ($1["name"] as? String ?? "") }
+        return result
     }
 }
 
@@ -157,8 +238,8 @@ struct AppIdentity {
     let pid: Int
     let bundleId: String
     let name: String
-    /// Whether the app counts as something a human would recognize and approve;
-    /// helpers and agents cannot be approved, which prevents loops.
+    /// Whether the app counts as something a human would recognize and approve.
+    /// Our own helper is excluded: approving it would let the agent drive itself.
     let isApprovable: Bool
 }
 
@@ -168,25 +249,23 @@ func identity(of pid: Int) -> AppIdentity {
     }
     let bundleId = app.bundleIdentifier ?? ""
     let name = app.localizedName ?? bundleId
-    // System daemons and our own helper are not meaningful approval targets.
     let mine = app.bundleIdentifier == Bundle.main.bundleIdentifier
     return AppIdentity(pid: pid, bundleId: bundleId, name: name, isApprovable: !mine && !bundleId.isEmpty)
 }
 
-// MARK: - The approval dialog
+// MARK: - The approval dialogs
 
-/// Outcome of an access decision, mirroring what the model is told.
 enum AccessDecision {
-    case allowed(grantedNow: Bool)
+    case allowed(grantedNow: Bool, tier: AccessTier)
     case denied
     case notApprovable(String)
 }
 
-/// Ask the human, in a real modal dialog, whether the agent may operate this app.
+/// Ask the human whether the agent may operate this app, offering the machine tier.
 ///
-/// The dialog names the application, states exactly what it enables, and offers a
-/// persistent "Don't Allow" so a refusal is respected instead of re-asked. It is
-/// the only place where the agent's authority expands.
+/// Three buttons is deliberate. "Always" is not buried in a menu — it is a visible
+/// choice — but the default is the narrow one, and the dialog spells out what each
+/// option means. A user who picks "always" is choosing, not being tricked.
 func requestAppAccess(_ identity: AppIdentity, reason: String?) -> AccessDecision {
     guard identity.isApprovable else {
         return .notApprovable("\(identity.name) cannot be authorized for computer use")
@@ -204,24 +283,35 @@ func requestAppAccess(_ identity: AppIdentity, reason: String?) -> AccessDecisio
         alert.informativeText = [
             reason ?? "智能体请求查看并操作这个应用的窗口。",
             "",
-            "它可以看到该应用的窗口内容（截图与无障碍信息），并在其中点击、输入和滚动。",
-            "你的真实鼠标和键盘不会被接管，焦点也不会被抢走；被操作的应用左上角会显示一个标记。",
+            "它可以查看该应用的窗口内容（截图与无障碍信息），并在其中点击、输入和滚动。",
+            "你的真实鼠标和键盘不会被接管，焦点也不会被抢走；被操作的窗口左上角会显示标记。",
             "",
-            "控制范围仅限这个应用，直到你在设置里撤销。",
+            "「仅此应用」：只授权 \(identity.name)。",
+            "「允许全部应用」：授权这台机器上的所有应用，之后不再逐个询问。",
+            "随时可在设置中用 glint_access 撤销。",
         ].joined(separator: "\n")
         alert.alertStyle = .informational
         alert.icon = NSImage(systemSymbolName: "cursorarrow.rays", accessibilityDescription: nil)
-        alert.addButton(withTitle: "允许")
+        // Narrowest option first and last-but-one, so the safe choice is also the
+        // easiest: Return picks "this app only".
+        alert.addButton(withTitle: "仅此应用")
+        alert.addButton(withTitle: "允许全部应用")
         alert.addButton(withTitle: "不允许")
+        if let cancel = alert.buttons.last { cancel.keyEquivalent = "\u{1b}" }
 
-        // Accessory apps cannot show a modal sheet, so run the alert as a
-        // standalone modal window while the helper temporarily becomes regular.
         let response = alert.runModal()
-        if response == .alertFirstButtonReturn {
-            AccessRegistry.shared.allow(bundleId: identity.bundleId, displayName: identity.name)
-            decision = .allowed(grantedNow: true)
-        } else {
-            AccessRegistry.shared.deny(bundleId: identity.bundleId, displayName: identity.name)
+        switch response {
+        case .alertFirstButtonReturn:
+            AccessRegistry.shared.allowApp(bundleId: identity.bundleId, displayName: identity.name)
+            decision = .allowed(grantedNow: true, tier: .app)
+        case .alertSecondButtonReturn:
+            // The machine grant is recorded on explicit confirmation only. It does
+            // not appear from a config default or a previous session.
+            AccessRegistry.shared.allowMachine()
+            AccessRegistry.shared.allowApp(bundleId: identity.bundleId, displayName: identity.name)
+            decision = .allowed(grantedNow: true, tier: .machine)
+        default:
+            AccessRegistry.shared.denyApp(bundleId: identity.bundleId, displayName: identity.name)
             decision = .denied
         }
         NSApp.setActivationPolicy(previousPolicy)
@@ -236,25 +326,25 @@ func requestAppAccess(_ identity: AppIdentity, reason: String?) -> AccessDecisio
     return decision
 }
 
-/// Gate every action through the grant table, prompting on first use.
+/// Gate every action through the tier table, prompting only when it must.
 ///
-/// - Parameter promptIfNeeded: false for read-only observation on an app that is
-///   already allowed, true otherwise.
-/// - Throws: `RPCError.permission` with code `APP_NOT_AUTHORIZED` when the human
-///   declined, so the model can report it instead of retrying forever.
+/// - Throws: `RPCError.notAuthorized` when the human declined, with a message telling
+///   the model to stop rather than retry.
 func authorizeApp(pid: Int, action: String) throws -> AppIdentity {
     let identity = identity(of: pid)
     if !identity.isApprovable {
-        // Windowless system surfaces still deserve a clear answer.
         throw RPCError.permission("\(action) targets \(identity.name), which is not an app that can be authorized")
     }
-    if AccessRegistry.shared.isAllowed(identity.bundleId) {
+
+    let current = AccessRegistry.shared.tier(for: identity.bundleId)
+    if current.allowed {
         AccessRegistry.shared.touch(bundleId: identity.bundleId)
         return identity
     }
     if AccessRegistry.shared.isDenied(identity.bundleId) {
         throw RPCError.notAuthorized(
-            "the user declined access to \(identity.name) (bundle \(identity.bundleId)); do not retry, ask the user to grant it in the Glint settings")
+            "the user declined access to \(identity.name) (bundle \(identity.bundleId)); do not retry, "
+            + "ask the user to grant it with glint_access")
     }
 
     let reason = "智能体想要\(action)\(identity.name)。"

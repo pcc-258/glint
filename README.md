@@ -35,9 +35,19 @@ Glint takes the other path:
 
 ## Three boundaries
 
-**1. Per-application approval.** The first time the agent touches an app, a dialog
-names it and states what it enables. Decline once and it is remembered: further
-attempts fail with `APP_NOT_AUTHORIZED` instead of nagging you.
+**1. Approval at three tiers, granted once.** Authorization is a standing decision,
+not a per-click question:
+
+| Tier | How it is granted | Effect |
+| --- | --- | --- |
+| nothing | default | every action asks |
+| one app | the per-app dialog | that app stops asking |
+| whole machine | `glint_access level=machine` | nothing asks again |
+
+The first dialog names the app and offers all three outcomes, with "this app only"
+as the default. Decline once and it is remembered: further attempts fail with
+`APP_NOT_AUTHORIZED` instead of nagging. `glint_access action=list` reports the
+tier; `action=revoke level=all` withdraws everything.
 
 **2. A visible badge.** Every window being operated shows a pulsing "Glint 正在操作"
 capsule at its top-left. It follows the window, and fades out eight seconds after
