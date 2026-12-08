@@ -1,0 +1,202 @@
+# Glint
+
+**Computer use for AI agents on macOS — without hijacking your Mac.**
+
+Glint lets an agent operate any application window in the background. It has its
+own pointer, it targets a specific window, and it never moves your cursor or steals
+your focus.
+
+```
+your real mouse  ──►  untouched, always
+Glint's pointer  ──►  click-through overlay, own theme
+input delivery   ──►  CGEventPostToPid, straight to the target process
+operated window  ──►  "Glint 正在操作" badge in the top-left corner
+```
+
+Ships as a DSH plugin, but the native helper is a standalone process with a
+[JSON-over-socket protocol](native/README.md) that any host can drive.
+
+## Why not just drive the screen
+
+Most computer-use agents move the system cursor and take keyboard focus. That
+makes the machine unusable while the agent works, and it means a single bad
+coordinate clicks the wrong thing.
+
+Glint takes the other path:
+
+| | Conventional | Glint |
+| --- | --- | --- |
+| Pointer | moves the real cursor | draws its own, never touches yours |
+| Focus | steals it | leaves your foreground app alone |
+| Target | "wherever the cursor is" | an explicit `window_id` |
+| Occluded windows | not visible | captured normally |
+| Approval | blanket | per application, by dialog |
+| Limits | prompt-level | enforced in native code |
+
+## Three boundaries
+
+**1. Per-application approval.** The first time the agent touches an app, a dialog
+names it and states what it enables. Decline once and it is remembered: further
+attempts fail with `APP_NOT_AUTHORIZED` instead of nagging you.
+
+**2. A visible badge.** Every window being operated shows a pulsing "Glint 正在操作"
+capsule at its top-left. It follows the window, and fades out eight seconds after
+the agent stops, or immediately when the window closes. Nothing happens silently.
+
+**3. Scopes are hard limits.** `glint_scope` pins the agent to one window or one
+application. Anything outside fails with `OUT_OF_SCOPE` — in native code, not in
+the prompt. Scoping also shrinks what the model has to read, so it costs fewer
+tokens and is harder to distract.
+
+## Install
+
+```bash
+git clone https://github.com/pcc-258/glint.git
+cd glint
+
+npm run build:native      # compiles Swift, signs, installs to /Applications/Glint.app
+npm run install-profile   # mount into your DSH profile
+npm run permissions       # open the two System Settings panes
+```
+
+In **System Settings › Privacy & Security**, enable **Glint** under:
+
+- **Accessibility** — read the accessibility tree, deliver input
+- **Screen & System Audio Recording** — capture windows
+
+Then:
+
+```bash
+npm run permissions -- --restart   # make the helper re-read the grants
+npm run smoke                      # verify everything works
+```
+
+Restart DeepSeek Harness to mount the plugin.
+
+> Screen Recording is yours to grant. Glint never flips a TCC switch on your
+> behalf, and cannot.
+
+### Permissions survive rebuilds
+
+macOS keys grants to an app's identity *and* its location. Glint therefore installs
+to a fixed path and signs ad-hoc with an explicit designated requirement naming
+only the bundle id:
+
+```
+designated => identifier "com.local.dsh.computer-use"
+```
+
+Without that requirement an ad-hoc signature's identity is its cdhash, which
+changes on every build and silently revokes your grants. No certificate, no
+keychain, no password prompt.
+
+## Use
+
+```
+glint_scope      action=window window_id=123      # pin to one window
+glint_snapshot   window_id=123                    # read the tree
+glint_click      window_id=123 element_token=s000003:42
+glint_type_text  window_id=123 text="hello" element_token=s000003:44
+glint_screenshot window_id=123
+```
+
+Prefer **element tokens** over pixels: resolution-independent, works on background
+windows, and survives occlusion. Use screenshot pixels when the tree is empty or
+misleading (Electron, canvas, games) — those are the pixels of the window you
+captured, origin top-left.
+
+### Tools
+
+**Scope and access** — `glint_scope`, `glint_access`, `glint_permissions`
+
+**Observation** — `glint_list_apps`, `glint_list_windows`, `glint_snapshot`,
+`glint_screenshot`, `glint_zoom`
+
+**Actions** — `glint_click`, `glint_double_click`, `glint_right_click`,
+`glint_mouse_move`, `glint_drag`, `glint_scroll`, `glint_type_text`,
+`glint_press_key`, `glint_hold_key`, `glint_perform_action`, `glint_set_value`
+
+**Lifecycle** — `glint_launch_app`, `glint_activate`, `glint_raise_window`
+
+**Appearance** — `glint_cursor`, `glint_cursor_theme`
+
+## Theme the pointer
+
+The pointer is a setting, not a constant. Five built-ins plus your own PNG, applied
+live, no restart:
+
+```bash
+glint_cursor_theme theme=arrow        # solid dark arrow, white keyline (default)
+glint_cursor_theme theme=outline      # white arrow, thin dark edge
+glint_cursor_theme theme=dot          # dot with a halo
+glint_cursor_theme theme=ring         # hollow ring
+glint_cursor_theme theme=crosshair    # precise targeting
+
+glint_cursor_theme theme=image image_path=/Users/you/cursor.png scale=1.5
+glint_cursor_theme open_picker=true   # native file dialog
+```
+
+Stored at `~/Library/Application Support/DSH Computer Use/cursor.json`. Each theme
+carries its own hotspot — an arrow's tip, a dot's centre — so swapping the glyph
+never shifts where clicks land.
+
+## How it works
+
+```
+┌──────────────────────────────┐
+│ DSH (node)                   │
+│  index.js       24 tools     │
+│  lib/helper-client.js        │
+└───────────┬──────────────────┘
+            │ unix socket, JSON lines, 0600
+┌───────────▼──────────────────┐
+│ /Applications/Glint.app      │
+│  main.swift       dispatch   │
+│  VirtualCursor    overlay    │
+│  ActivityBadge    badge      │
+│  Approval         consent    │
+│  Scope            hard limit │
+│  AX  ·  Capture  ·  Input    │
+└──────────────────────────────┘
+```
+
+**Why a socket and not a pipe.** TCC attributes permissions to the *responsible*
+process. A binary spawned by node inherits node as its responsible process, so you
+would end up granting Accessibility to your terminal or to DSH — Glint would never
+appear in System Settings. Launching the bundle through LaunchServices makes it its
+own responsible process. The side effect is useful: the helper outlives a plugin
+reload, so the pointer does not blink out between turns.
+
+## Requirements
+
+- macOS 14+ (uses `SCScreenshotManager`)
+- Xcode command line tools
+- Node 20+
+
+## Known limits
+
+- Some apps ignore posted events even when delivery succeeds. Try
+  `glint_perform_action` on the element, then `glint_activate` as a last resort.
+- Electron and Catalyst trees can be wrong or empty; cross-check with a screenshot.
+- Mixed-scale multi-monitor setups resolve coordinates by the display holding most
+  of the window.
+- Intel Macs: set `TARGET` to `x86_64` in `scripts/build-native.sh`.
+- Pre-1.0. The socket protocol is stable enough to build against but may change.
+
+## Development
+
+```bash
+npm run build:native                  # build + install
+npm run build:native -- --no-install  # build only
+npm run check                         # plugin loads, 24 tools register
+npm run check:tools                   # real execute path
+npm run smoke                         # native layer
+npm run demo                          # end-to-end: background type, verify, close
+```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) before sending a change, and
+[SECURITY.md](SECURITY.md) for the threat model.
+
+## License
+
+MIT

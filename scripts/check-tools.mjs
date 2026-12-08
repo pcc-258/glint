@@ -1,0 +1,173 @@
+#!/usr/bin/env node
+/**
+ * Exercise the registered tool definitions the way the DSH executor does:
+ * validate arguments against the compiled schema, call `execute`, and run the
+ * output renderer. This proves the tool surface works end to end minus the
+ * model, which is the only part that needs a live DSH turn.
+ *
+ *   node scripts/check-tools.mjs             read-only tools
+ *   node scripts/check-tools.mjs --mutating  also drive real input
+ */
+import { apply } from '../index.js'
+
+const mutating = process.argv.includes('--mutating')
+const registered = new Map()
+const effects = []
+
+const ctx = {
+  get() { return undefined },
+  effect(factory, label) {
+    const disposer = factory()
+    effects.push({ label, disposer })
+    return () => {}
+  },
+  tools: { register(definition) { registered.set(definition.name, definition); return () => {} } },
+  systemPrompt: { section() { return () => {} } },
+}
+
+let failures = 0
+function check(label, condition, detail) {
+  if (condition) console.log(`  ok    ${label}`)
+  else {
+    failures += 1
+    console.log(`  FAIL  ${label}${detail ? ` — ${detail}` : ''}`)
+  }
+}
+
+/** Minimal JSON Schema check for the subset the plugin declares. */
+function validate(schema, value) {
+  if (schema.type === 'object') {
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) return 'not an object'
+    for (const key of schema.required ?? []) {
+      if (value[key] === undefined) return `missing required "${key}"`
+    }
+    for (const [key, node] of Object.entries(schema.properties ?? {})) {
+      if (value[key] === undefined) continue
+      if (node.type === 'string' && typeof value[key] !== 'string') return `${key} must be a string`
+      if (node.type === 'number' && typeof value[key] !== 'number') return `${key} must be a number`
+      if (node.type === 'integer' && !Number.isInteger(value[key])) return `${key} must be an integer`
+      if (node.type === 'boolean' && typeof value[key] !== 'boolean') return `${key} must be a boolean`
+      if (node.type === 'array' && !Array.isArray(value[key])) return `${key} must be an array`
+      if (node.enum && !node.enum.includes(value[key])) return `${key} is not one of ${node.enum}`
+    }
+  }
+  return undefined
+}
+
+const exec = { signal: new AbortController().signal, callId: 'test' }
+
+async function run(name, args) {
+  const definition = registered.get(name)
+  if (!definition) throw new Error(`tool ${name} is not registered`)
+  const violation = validate(definition.parameters, args)
+  if (violation) throw new Error(`arguments rejected: ${violation}`)
+  const value = await definition.execute(args, exec)
+  const content = definition.output.render(args, value)
+  return { value, content }
+}
+
+try {
+  await apply(ctx, {})
+  console.log(`registered ${registered.size} tools\n`)
+
+  console.log('platform status')
+  const permissions = await run('glint_permissions', {})
+  check('permissions responds', typeof permissions.value.accessibility === 'boolean')
+  check('reports helper pid', Number.isInteger(permissions.value.helper_pid))
+  const accessibility = permissions.value.accessibility
+  const screenRecording = permissions.value.screen_recording
+  console.log(`  accessibility=${accessibility} screen_recording=${screenRecording}`)
+
+  console.log('\napps')
+  const apps = await run('glint_list_apps', { running_only: true })
+  check('apps listed', apps.value.count > 0, `count=${apps.value.count}`)
+  check('renders as text', apps.content[0]?.type === 'text')
+
+  console.log('\nwindows')
+  const windows = await run('glint_list_windows', {})
+  check('windows listed', windows.value.count > 0, `count=${windows.value.count}`)
+  const usable = windows.value.windows
+    .filter((w) => w.bounds.width > 400 && w.bounds.height > 300)
+    .sort((a, b) => (b.bounds.width * b.bounds.height) - (a.bounds.width * a.bounds.height))
+  check('found a window to operate', usable.length > 0)
+  const target = usable[0]
+
+  if (!target) throw new Error('no target window')
+  console.log(`\noperating window ${target.window_id} (${target.owner})\n`)
+
+  console.log('snapshot')
+  const snapshot = await run('glint_snapshot', { window_id: target.window_id, max_elements: 100 })
+  check('snapshot returned', typeof snapshot.value.snapshot_id === 'string')
+  check('renders markup', snapshot.content[0]?.text?.includes('snapshot_id='))
+  if (accessibility) check('tree populated', snapshot.value.element_count > 0, `${snapshot.value.element_count}`)
+
+  console.log('\nscreenshot')
+  if (!screenRecording) {
+    console.log('  skipped: Screen Recording not granted')
+  } else {
+    const shot = await run('glint_screenshot', { window_id: target.window_id, max_dimension: 1200 })
+    check('metadata block rendered', shot.content.some((block) => block.type === 'text'))
+    const hasImage = shot.content.some((block) => block.type === 'image')
+    // Without an attachment store an image cannot enter model content, so the
+    // tool writes a file and reports its path instead.
+    if (hasImage) check('image block rendered', true)
+    else {
+      check('falls back to a file path without an attachment store',
+        typeof shot.value.file === 'string' && shot.value.file.endsWith('.png'), shot.value.file)
+    }
+  }
+
+  if (mutating) {
+    console.log('\nmutating input')
+    const move = await run('glint_mouse_move', { window_id: target.window_id, relative: true, x: 450, y: 450 })
+    check('mouse_move delivered', move.value.method === 'mouse_move')
+    check('agent cursor is separate from the real one', move.value.real_cursor_untouched === true)
+    if (accessibility) {
+      const click = await run('glint_click', { window_id: target.window_id, relative: true, x: 450, y: 450 })
+      check('click delivered', click.value.delivered_via === 'CGEventPostToPid')
+      const key = await run('glint_press_key', { window_id: target.window_id, key: 'escape' })
+      check('key posted', key.value.method === 'press_key')
+    } else {
+      console.log('  skipped click/key: Accessibility not granted')
+    }
+  }
+
+  console.log('\nargument validation')
+  let rejected = false
+  try {
+    await run('glint_click', { relative: true, x: 10, y: 10 })
+  } catch (error) {
+    rejected = /missing required "window_id"/u.test(error.message)
+  }
+  check('missing window_id is rejected', rejected)
+
+  let badEnum = false
+  try {
+    await run('glint_click', { window_id: target.window_id, button: 'elbow' })
+  } catch (error) {
+    badEnum = /not one of/u.test(error.message)
+  }
+  check('invalid enum is rejected', badEnum)
+
+  let staleToken = false
+  try {
+    await run('glint_click', { window_id: target.window_id, element_token: 's999999:0' })
+  } catch (error) {
+    // Input needs Accessibility, which is checked before target resolution, so
+    // without the grant the expected failure is the permission gate.
+    staleToken = accessibility
+      ? /not part of a live snapshot|NOT_FOUND|fresh snapshot/u.test(error.message)
+      : /PERMISSION_REQUIRED|Accessibility/u.test(error.message)
+  }
+  check('unknown element token is rejected', staleToken)
+} catch (error) {
+  failures += 1
+  console.error(`\nERROR ${error.message}`)
+} finally {
+  for (const { disposer } of effects) {
+    try { if (typeof disposer === 'function') await disposer() } catch { /* ignore */ }
+  }
+}
+
+console.log(failures === 0 ? '\nAll tool checks passed.' : `\n${failures} check(s) failed.`)
+process.exit(failures === 0 ? 0 : 1)

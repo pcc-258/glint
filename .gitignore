@@ -1,0 +1,16 @@
+# Build output
+native/.build/
+native/bin/
+
+# macOS
+.DS_Store
+
+# Node
+node_modules/
+npm-debug.log*
+pnpm-debug.log*
+
+# Local signing material (never commit: it is machine-specific)
+*.p12
+*.pem
+*.cer

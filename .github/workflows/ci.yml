@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  native-build:
+    name: Build native helper
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          sw_vers
+          swiftc --version
+          node --version
+
+      - name: Compile the Swift helper
+        run: |
+          # --no-install: CI must not touch /Applications, and there is no
+          # interactive session to answer a TCC prompt.
+          ./scripts/build-native.sh --no-install
+
+      - name: Verify the signed bundle
+        run: |
+          codesign --verify --deep --strict "native/bin/Glint.app"
+          echo "designated requirement:"
+          codesign -d -r- "native/bin/Glint.app" 2>&1 | tail -1
+          # The requirement must name the bundle id rather than a cdhash, or
+          # users lose their macOS grants on every rebuild.
+          codesign -d -r- "native/bin/Glint.app" 2>&1 | grep -q 'identifier "com.local.dsh.computer-use"'
+
+      - name: Check the executable runs
+        run: |
+          file "native/bin/Glint.app/Contents/MacOS/Glint"
+          test -x "native/bin/Glint.app/Contents/MacOS/Glint"
+
+  plugin-checks:
+    name: Plugin checks
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Compile the helper
+        run: ./scripts/build-native.sh --no-install
+
+      - name: Plugin loads and all tools register
+        run: npm run check
+
+      - name: Tool definitions compile against the DSH contract
+        run: node scripts/check-schemas.mjs
+
+      - name: No stray debug scripts
+        run: |
+          # Files starting with "_" are scratch work and must not be committed.
+          if ls scripts/_* 2>/dev/null; then
+            echo "scratch scripts found in scripts/"
+            exit 1
+          fi
