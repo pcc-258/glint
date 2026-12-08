@@ -36,7 +36,6 @@ jobs:
     # native/Windows/STATUS.md). A red check on every push would train people to
     # ignore CI, which is worse than an advisory job that turns green the moment the
     # toolchain lands.
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
 
@@ -101,28 +100,24 @@ jobs:
           }
 
       - name: Swift toolchain
+        id: toolchain
         shell: pwsh
         run: |
-          # Deliberately not installed here. Every approach tried either 404'd, hung
+          # Deliberately not installed here: every approach tried either 404'd, hung
           # on a desktop-less bootstrapper, or installed nothing (see
-          # native/Windows/STATUS.md for the table). Installing it on each push would
-          # cost more than the check is worth, so the Swift typecheck is opt-in:
-          # provide a toolchain via SWIFT_BIN and it runs.
-          if (-not $env:SWIFT_BIN) {
-            Write-Host "::warning::no SWIFT_BIN set; skipping the Swift typecheck."
-            Write-Host "::warning::The bridge is still verified above. See native/Windows/STATUS.md."
-            Add-Content -Path $env:GITHUB_ENV -Value "SKIP_TOOLCHAIN=1"
-          } else {
+          # native/Windows/STATUS.md). Installing it on each push would cost more than
+          # the check is worth, so the Swift typecheck is opt-in via SWIFT_BIN.
+          if ($env:SWIFT_BIN) {
             Write-Host "using toolchain at $env:SWIFT_BIN"
+            "HAVE_TOOLCHAIN=1" | Out-File -FilePath $env:GITHUB_ENV -Append
+          } else {
+            Write-Host "::warning::Swift typecheck did not run: no SWIFT_BIN on this runner. The C++ bridge above is still verified."
           }
 
       - name: Show the toolchain
+        if: env.HAVE_TOOLCHAIN == '1'
         shell: pwsh
         run: |
-          if (-not $env:SWIFT_BIN) {
-            Write-Host "::warning::skipping the Swift typecheck: no toolchain on this runner"
-            exit 0
-          }
           # Capture stdout and stderr together: swiftc's startup failure prints to
           # stderr only, and pwsh otherwise shows the throw site instead of the cause.
           # Resolve the compiler by its full path: GITHUB_PATH only affects later
@@ -136,9 +131,9 @@ jobs:
           if ($code -ne 0) { throw "swiftc failed with exit code $code" }
 
       - name: Typecheck the contract and the Windows implementation
+        if: env.HAVE_TOOLCHAIN == '1'
         shell: pwsh
         run: |
-          if (-not $env:SWIFT_BIN) { exit 0 }
           $compiler = Join-Path $env:SWIFT_BIN 'swiftc.exe'
           & $compiler -typecheck `
             native/Contract/PlatformContract.swift `
