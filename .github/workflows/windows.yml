@@ -5,12 +5,15 @@ name: Windows compile
 # the project owns.
 #
 # It deliberately does NOT verify behaviour. Driving real windows needs an
-# interactive Windows session, which is still outstanding; the README says so.
+# interactive Windows session, which is still outstanding.
 #
-# The Swift toolchain is installed by fetching the official installer directly
-# rather than through a marketplace action. The action resolved a release asset
-# that 404'd on three consecutive runs, and a URL this repository controls is a
-# shorter feedback loop than someone else's version metadata.
+# The Swift toolchain is unpacked from the official *artifact* rather than run through
+# an installer. Three approaches failed before this one:
+#   1. compnerd/gha-setup-swift with a pinned tag  -> release asset 404
+#   2. the same action with swift-version/swift-build -> 404
+#   3. the official .exe with /quiet -> installed nothing to C:\Library\Developer
+# The artifact is a plain archive, so unpacking it and putting swiftc on PATH is a
+# path with no installer behaviour to depend on.
 
 on:
   push:
@@ -31,18 +34,40 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install the Swift toolchain
-        # Truly no inputs: every explicit version/tag produced an asset URL that
-        # 404'd. With no inputs the action uses the release it tests against.
-        uses: compnerd/gha-setup-swift@main
-
-      - name: Path check
+      - name: Unpack the Swift toolchain
         shell: pwsh
         run: |
-          # The action puts swiftc on PATH; this prints the version so a toolchain
-          # problem is obvious before the typecheck runs.
+          # The Windows artifact ships as a self-extracting archive; unpacking avoids
+          # the installer's silent-failure mode entirely.
+          $version = '6.1'
+          $artifact = "https://download.swift.org/swift-$version-release/windows10/swift-$version-RELEASE/swift-$version-RELEASE-windows10.exe"
+          Write-Host "artifact: $artifact"
+
+          $target = Join-Path $env:RUNNER_TEMP 'swift'
+          New-Item -ItemType Directory -Force -Path $target | Out-Null
+
+          $archive = Join-Path $env:RUNNER_TEMP 'swift.zip'
+          Invoke-WebRequest -Uri $artifact -OutFile $archive
+          Write-Host "downloaded $([math]::Round((Get-Item $archive).Length / 1MB)) MB"
+
+          # The artifact is a 7z-style self-extractor; 7z ships on the runner image.
+          & 7z.exe x $archive "-o$target" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "unpack failed" }
+
+          $swiftc = Get-ChildItem $target -Recurse -Filter 'swiftc.exe' |
+            Select-Object -First 1
+          if ($null -eq $swiftc) {
+            throw "no swiftc.exe in the unpacked toolchain"
+          }
+          $swiftBin = Split-Path -Parent $swiftc.FullName
+          $swiftBin | Out-File -FilePath $env:GITHUB_PATH -Append
+          Write-Host "toolchain: $swiftBin"
+
+      - name: Show the toolchain
+        shell: pwsh
+        run: |
           swiftc --version
-          if ($LASTEXITCODE -ne 0) { throw "swiftc is not on PATH" }
+          if ($LASTEXITCODE -ne 0) { throw "swiftc is not runnable" }
 
       - name: Typecheck the contract and the Windows implementation
         shell: pwsh
