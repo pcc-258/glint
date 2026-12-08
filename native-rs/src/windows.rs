@@ -24,14 +24,14 @@ use crate::protocol::Error;
 use windows::Win32::Foundation::{BOOL, CloseHandle, HANDLE, HMODULE, HWND, LPARAM, RPC_E_CHANGED_MODE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
-    DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
+    DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject, HGDIOBJ,
 };
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
     IUIAutomationValuePattern, UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId,
     UIA_HasKeyboardFocusPropertyId, UIA_InvokePatternId, UIA_IsEnabledPropertyId,
-    UIA_LocalizedControlTypePropertyId, UIA_NamePropertyId, UIA_PATTERN_ID, UIA_PROPERTY_ID,
+    UIA_LocalizedControlTypePropertyId, UIA_NamePropertyId, UIA_PROPERTY_ID,
     UIA_ValuePatternId, UIA_ValueValuePropertyId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_VSC, MapVirtualKeyW};
@@ -337,7 +337,7 @@ impl crate::platform::Platform for WindowsPlatform {
     fn capture_display(&self, _display_id: u32, max_dimension: Option<u32>)
         -> Result<Capture, Error> {
         // A display capture is the desktop window's own capture.
-        capture_window(HWND(0), max_dimension)
+        capture_window(HWND::default(), max_dimension)
     }
 
     fn crop_region(&self, window_id: i64, x1: f64, y1: f64, x2: f64, y2: f64, padding: f64)
@@ -784,11 +784,19 @@ impl crate::platform::Platform for WindowsPlatform {
             identity.name
         );
         let text = HSTRING::from(message);
+        // The caption must outlive the call: `PCWSTR` is a raw pointer into the
+        // `HSTRING`'s buffer, so building it inline from a temporary `HSTRING`
+        // would leave a dangling pointer. It is bound to a local instead.
+        let caption = HSTRING::from("Glint");
         unsafe {
-            let result = MessageBoxW(None,
+            // `HWND` is a bare handle in this crate version, so the null handle is
+            // spelled `HWND::default()` rather than `None`.
+            let result = MessageBoxW(
+                HWND::default(),
                 PCWSTR(text.as_ptr()),
-                PCWSTR(HSTRING::from("Glint").as_ptr()),
-                MB_YESNO | MB_ICONQUESTION);
+                PCWSTR(caption.as_ptr()),
+                MB_YESNO | MB_ICONQUESTION,
+            );
             if result == IDYES {
                 AccessChoice::ThisApp
             } else {
@@ -886,18 +894,21 @@ fn modifier_codes(names: &[String]) -> Vec<u16> {
     codes
 }
 
-/// Capture one window (or the desktop, for `HWND(0)`) as PNG.
+/// Capture one window (or the desktop, for the null handle) as PNG.
 fn capture_window(hwnd: HWND, max_dimension: Option<u32>) -> Result<Capture, Error> {
     use windows::Win32::Foundation::RECT;
     let mut rect = RECT::default();
-    if hwnd.0 != 0 {
+    if !hwnd.is_invalid() {
         unsafe {
             GetWindowRect(hwnd, &mut rect)
                 .map_err(|error| Error::operation(format!("could not read window bounds: {error}")))?;
         }
     } else {
         // The desktop window's own bounds are the virtual screen.
-        use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+            SM_YVIRTUALSCREEN,
+        };
         unsafe {
             rect.left = GetSystemMetrics(SM_XVIRTUALSCREEN);
             rect.top = GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -909,11 +920,12 @@ fn capture_window(hwnd: HWND, max_dimension: Option<u32>) -> Result<Capture, Err
     let height = (rect.bottom - rect.top).max(1) as u32;
 
     unsafe {
-        let screen_dc = GetDC(None);
+        let screen_dc = GetDC(HWND::default());
         if screen_dc.is_invalid() {
             return Err(Error::operation("could not get a device context"));
         }
-        let memory_dc = CreateCompatibleDC(Some(screen_dc));
+        // `CreateCompatibleDC` takes a bare `HDC` in this crate version.
+        let memory_dc = CreateCompatibleDC(screen_dc);
         let mut info = BITMAPINFO::default();
         info.bmiHeader = BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -925,29 +937,54 @@ fn capture_window(hwnd: HWND, max_dimension: Option<u32>) -> Result<Capture, Err
             ..Default::default()
         };
         let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-        let bitmap = CreateDIBSection(Some(memory_dc), &info, DIB_RGB_COLORS, &mut bits,
-            None, 0).map_err(|error| Error::operation(format!("could not allocate a bitmap: {error}")))?;
-        let old = SelectObject(memory_dc, bitmap.into());
+        let bitmap = CreateDIBSection(
+            memory_dc,
+            &info,
+            DIB_RGB_COLORS,
+            &mut bits,
+            // No file-mapping section: the section handle is a null `HANDLE`.
+            HANDLE::default(),
+            0,
+        )
+        .map_err(|error| Error::operation(format!("could not allocate a bitmap: {error}")))?;
+        // `SelectObject` takes an `HGDIOBJ`, so the bitmap is converted through
+        // that type explicitly; the old object is kept so the memory DC can be
+        // restored before it is deleted.
+        let old = SelectObject(memory_dc, HGDIOBJ::from(bitmap));
 
         // PrintWindow with PW_RENDERFULLCONTENT renders DirectComposition surfaces,
         // so an occluded window still yields its own pixels. Plain BitBlt would
         // return black for most modern apps, which is why it is only the fallback.
         let mut rendered = false;
-        if hwnd.0 != 0 {
-            rendered = PrintWindow(hwnd, memory_dc, PW_RENDERFULLCONTENT).as_bool();
+        if !hwnd.is_invalid() {
+            // `PW_RENDERFULLCONTENT` is a plain `u32` in this crate version, while
+            // `PrintWindow` wants `PRINT_WINDOW_FLAGS`; the value is the same flag.
+            rendered = PrintWindow(hwnd, memory_dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT))
+                .as_bool();
         }
 
         let mut png = Vec::new();
         if !rendered {
-            use windows::Win32::Graphics::Gdi::BitBlt;
-            use windows::Win32::Graphics::Gdi::SRCCOPY;
-            let blit = BitBlt(memory_dc, 0, 0, width as i32, height as i32,
-                Some(screen_dc), rect.left, rect.top, SRCCOPY);
+            use windows::Win32::Graphics::Gdi::{BitBlt, SRCCOPY};
+            let blit = BitBlt(
+                memory_dc,
+                0,
+                0,
+                width as i32,
+                height as i32,
+                screen_dc,
+                rect.left,
+                rect.top,
+                SRCCOPY,
+            );
             if blit.is_err() {
                 SelectObject(memory_dc, old);
-                let _ = DeleteObject(bitmap.into());
+                // Cleanup failures are ignored: the process is about to report a
+                // rendering failure, and a leaked DC or bitmap for a failed capture
+                // is not something the caller can act on.
+                let _ = DeleteObject(bitmap);
                 let _ = DeleteDC(memory_dc);
-                ReleaseDC(None, screen_dc);
+                ReleaseDC(HWND::default(), screen_dc);
                 return Err(Error::operation("could not render the window"));
             }
         }
@@ -959,9 +996,11 @@ fn capture_window(hwnd: HWND, max_dimension: Option<u32>) -> Result<Capture, Err
         }
 
         SelectObject(memory_dc, old);
-        let _ = DeleteObject(bitmap.into());
+        // Same as above: the capture is either about to succeed or fail on its own
+        // terms, and a GDI handle leak in a single-shot helper is not actionable.
+        let _ = DeleteObject(bitmap);
         let _ = DeleteDC(memory_dc);
-        ReleaseDC(None, screen_dc);
+        ReleaseDC(HWND::default(), screen_dc);
 
         if png.is_empty() {
             return Err(Error::permission(
@@ -969,7 +1008,14 @@ fn capture_window(hwnd: HWND, max_dimension: Option<u32>) -> Result<Capture, Err
             ));
         }
         let (pixel_width, pixel_height, png) = maybe_downscale(width, height, png, max_dimension);
-        Ok(Capture { png, pixel_width, pixel_height, scale: 1.0 })
+        // `scale` is 1.0 because the DIB is 1:1 with the window's physical pixels, and
+        // the process is DPI aware, so a capture pixel is a physical pixel.
+        Ok(Capture {
+            png,
+            pixel_width,
+            pixel_height,
+            scale: 1.0,
+        })
     }
 }
 
@@ -1162,64 +1208,174 @@ struct Description {
     focused: bool,
 }
 
+/// The `role` string for a control type id, in the same vocabulary the model
+/// already saw on macOS (`AXButton`, `AXTextField`, ...).
+///
+/// The mapping is deliberately explicit: a control type id is an integer on the
+/// wire, so turning it into a name is the only way a model can reason about it.
+/// `Custom` is what a provider that reports no standard type gets.
+fn role_name(control_type: i32) -> &'static str {
+    use windows::Win32::UI::Accessibility::{
+        UIA_ButtonControlTypeId, UIA_CalendarControlTypeId, UIA_CheckBoxControlTypeId,
+        UIA_ComboBoxControlTypeId, UIA_DataGridControlTypeId, UIA_DataItemControlTypeId,
+        UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_GroupControlTypeId,
+        UIA_HeaderControlTypeId, UIA_HeaderItemControlTypeId, UIA_HyperlinkControlTypeId,
+        UIA_ImageControlTypeId, UIA_ListControlTypeId, UIA_ListItemControlTypeId,
+        UIA_MenuBarControlTypeId, UIA_MenuControlTypeId, UIA_MenuItemControlTypeId,
+        UIA_PaneControlTypeId, UIA_ProgressBarControlTypeId, UIA_RadioButtonControlTypeId,
+        UIA_ScrollBarControlTypeId, UIA_SeparatorControlTypeId, UIA_SliderControlTypeId,
+        UIA_SpinnerControlTypeId, UIA_SplitButtonControlTypeId, UIA_StatusBarControlTypeId,
+        UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TableControlTypeId,
+        UIA_TextControlTypeId, UIA_ThumbControlTypeId, UIA_TitleBarControlTypeId,
+        UIA_ToolBarControlTypeId, UIA_ToolTipControlTypeId, UIA_TreeControlTypeId,
+        UIA_TreeItemControlTypeId, UIA_WindowControlTypeId,
+    };
+    match control_type {
+        value if value == UIA_ButtonControlTypeId.0 => "AXButton",
+        value if value == UIA_CalendarControlTypeId.0 => "AXCalendar",
+        value if value == UIA_CheckBoxControlTypeId.0 => "AXCheckBox",
+        value if value == UIA_ComboBoxControlTypeId.0 => "AXComboBox",
+        value if value == UIA_DataGridControlTypeId.0 => "AXDataGrid",
+        value if value == UIA_DataItemControlTypeId.0 => "AXDataItem",
+        value if value == UIA_DocumentControlTypeId.0 => "AXDocument",
+        value if value == UIA_EditControlTypeId.0 => "AXTextField",
+        value if value == UIA_GroupControlTypeId.0 => "AXGroup",
+        value if value == UIA_HeaderControlTypeId.0 => "AXHeader",
+        value if value == UIA_HeaderItemControlTypeId.0 => "AXHeaderItem",
+        value if value == UIA_HyperlinkControlTypeId.0 => "AXLink",
+        value if value == UIA_ImageControlTypeId.0 => "AXImage",
+        value if value == UIA_ListControlTypeId.0 => "AXList",
+        value if value == UIA_ListItemControlTypeId.0 => "AXListItem",
+        value if value == UIA_MenuBarControlTypeId.0 => "AXMenuBar",
+        value if value == UIA_MenuControlTypeId.0 => "AXMenu",
+        value if value == UIA_MenuItemControlTypeId.0 => "AXMenuItem",
+        value if value == UIA_PaneControlTypeId.0 => "AXPane",
+        value if value == UIA_ProgressBarControlTypeId.0 => "AXProgressIndicator",
+        value if value == UIA_RadioButtonControlTypeId.0 => "AXRadioButton",
+        value if value == UIA_ScrollBarControlTypeId.0 => "AXScrollBar",
+        value if value == UIA_SeparatorControlTypeId.0 => "AXSeparator",
+        value if value == UIA_SliderControlTypeId.0 => "AXSlider",
+        value if value == UIA_SpinnerControlTypeId.0 => "AXSpinner",
+        value if value == UIA_SplitButtonControlTypeId.0 => "AXSplitButton",
+        value if value == UIA_StatusBarControlTypeId.0 => "AXStatusBar",
+        value if value == UIA_TabControlTypeId.0 => "AXTabGroup",
+        value if value == UIA_TabItemControlTypeId.0 => "AXTab",
+        value if value == UIA_TableControlTypeId.0 => "AXTable",
+        value if value == UIA_TextControlTypeId.0 => "AXStaticText",
+        value if value == UIA_ThumbControlTypeId.0 => "AXThumb",
+        value if value == UIA_TitleBarControlTypeId.0 => "AXTitleBar",
+        value if value == UIA_ToolBarControlTypeId.0 => "AXToolBar",
+        value if value == UIA_ToolTipControlTypeId.0 => "AXToolTip",
+        value if value == UIA_TreeControlTypeId.0 => "AXOutline",
+        value if value == UIA_TreeItemControlTypeId.0 => "AXOutlineRow",
+        value if value == UIA_WindowControlTypeId.0 => "AXWindow",
+        _ => "AXUnknown",
+    }
+}
+
+/// A property as text, for the properties UI Automation always stores as a
+/// `BSTR`. A provider that reports a number instead still yields its digits, so
+/// nothing is invented when the type differs.
+fn property_text(
+    element: &IUIAutomationElement,
+    property: UIA_PROPERTY_ID,
+) -> String {
+    unsafe {
+        let Ok(value) = element.GetCurrentPropertyValue(property) else {
+            return String::new();
+        };
+        if let Ok(text) = BSTR::try_from(&value) {
+            return text.to_string();
+        }
+        String::new()
+    }
+}
+
+/// A property as a boolean. `VT_BOOL` is what UI Automation reports for these.
+fn property_bool(element: &IUIAutomationElement, property: UIA_PROPERTY_ID) -> Option<bool> {
+    unsafe {
+        let value = element.GetCurrentPropertyValue(property).ok()?;
+        bool::try_from(&value).ok()
+    }
+}
+
+/// The element's bounding rectangle, in physical pixels.
+///
+/// `UIA_BoundingRectanglePropertyId` is a `VARIANT` holding a `SAFEARRAY` of four
+/// doubles (`VT_R8 | VT_ARRAY`): left, top, width, height. There is no typed
+/// accessor for that shape in this crate version (`windows_core::VARIANT` only
+/// offers scalar conversions), so `VariantToDoubleArray` is used: it is the
+/// supported conversion helper for exactly this variant type, it bounds-checks
+/// against the destination length, and it does not hand out a raw array pointer
+/// that would then need to be released with `SafeArrayUnaccessData`.
+fn bounding_rectangle(element: &IUIAutomationElement) -> Option<(f64, f64, f64, f64)> {
+    use windows::Win32::System::Variant::VariantToDoubleArray;
+    unsafe {
+        let value = element
+            .GetCurrentPropertyValue(UIA_BoundingRectanglePropertyId)
+            .ok()?;
+        // UI Automation always reports four doubles here. A shorter array is a
+        // provider bug, and `VariantToDoubleArray` fails on it rather than
+        // writing past the buffer.
+        let mut rectangle = [0f64; 4];
+        let mut written: u32 = 0;
+        VariantToDoubleArray(&value, &mut rectangle, &mut written).ok()?;
+        if written < 4 {
+            return None;
+        }
+        Some((rectangle[0], rectangle[1], rectangle[2], rectangle[3]))
+    }
+}
+
 /// Read every attribute the model can use, in one place.
 fn describe(element: &IUIAutomationElement) -> Description {
     unsafe {
-        let role = element.GetCurrentPropertyValue(UIA_ControlTypePropertyId)
+        let control_type = element
+            .GetCurrentPropertyValue(UIA_ControlTypePropertyId)
             .ok()
-            .and_then(|value| value.to_string())
-            .unwrap_or_default();
-        let label = element.GetCurrentPropertyValue(UIA_NamePropertyId)
-            .ok()
-            .and_then(|value| value.to_string())
-            .unwrap_or_default();
-        let value_text = element.GetCurrentPropertyValue(UIA_ValueValuePropertyId)
-            .ok()
-            .and_then(|value| value.to_string())
-            .unwrap_or_default();
-        let enabled = element.GetCurrentPropertyValue(UIA_IsEnabledPropertyId)
-            .ok()
-            .and_then(|value| value.as_bool().ok())
-            .unwrap_or(true);
-        let focused = element.GetCurrentPropertyValue(UIA_HasKeyboardFocusPropertyId)
-            .ok()
-            .and_then(|value| value.as_bool().ok())
-            .unwrap_or(false);
+            .and_then(|value| i32::try_from(&value).ok())
+            .unwrap_or(0);
+        let role = role_name(control_type).to_string();
+        let label = property_text(element, UIA_NamePropertyId);
+        let value_text = property_text(element, UIA_ValueValuePropertyId);
+        // A provider that does not implement the property at all is disabled
+        // rather than enabled: refusing to act is the safe default.
+        let enabled = property_bool(element, UIA_IsEnabledPropertyId).unwrap_or(false);
+        let focused = property_bool(element, UIA_HasKeyboardFocusPropertyId).unwrap_or(false);
 
         let mut actions = Vec::new();
-        if element.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId).is_ok() {
+        if element
+            .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+            .is_ok()
+        {
             actions.push("Invoke".to_string());
         }
-        if element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).is_ok() {
+        if element
+            .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            .is_ok()
+        {
             actions.push("Value".to_string());
         }
 
-        // The bounding rectangle is in physical pixels on a DPI-aware process and
-        // in points otherwise; the helper is DPI-aware, so no conversion is needed.
-        let rect = element.GetCurrentPropertyValue(UIA_BoundingRectanglePropertyId)
-            .ok()
-            .and_then(|value| {
-                let mut out: *mut core::ffi::c_void = std::ptr::null_mut();
-                value.get_raw_value().ok_and(|raw| {
-                    out = raw as *mut _;
-                });
-                let rect: *const f64 = out as *const f64;
-                if rect.is_null() {
-                    None
-                } else {
-                    Some((*rect, *rect.add(1), *rect.add(2), *rect.add(3)))
-                }
-            });
+        // The rectangle is in physical pixels because the process declared
+        // per-monitor DPI awareness in `WindowsPlatform::new`, so it needs no
+        // conversion to reach the protocol's pixel coordinates.
+        let (x, y, width, height) = bounding_rectangle(element).unwrap_or((0.0, 0.0, 0.0, 0.0));
 
-        let (x, y, width, height) = rect.unwrap_or((0.0, 0.0, 0.0, 0.0));
         Description {
             role,
+            // UI Automation has no subrole or role description concept; the
+            // localized control type is the closest honest equivalent, and it is
+            // left empty when the provider does not supply one.
             subrole: String::new(),
-            role_description: String::new(),
+            role_description: property_text(element, UIA_LocalizedControlTypePropertyId),
             label,
             value: value_text,
             actions,
-            x, y, width, height,
+            x,
+            y,
+            width,
+            height,
             enabled,
             focused,
         }

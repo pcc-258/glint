@@ -59,3 +59,12 @@ pub fn install(state: State) {
 pub fn state() -> &'static State {
     STATE.get().expect("state installed before dispatch")
 }
+
+/// The state, if it has been installed yet.
+///
+/// Startup code runs in a fixed order, but one step (bringing AppKit up) has to ask
+/// the platform something before the socket exists. Returning `None` rather than
+/// panicking keeps that ordering refactorable instead of fatal.
+pub fn try_state() -> Option<&'static State> {
+    STATE.get()
+}

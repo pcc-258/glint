@@ -456,24 +456,42 @@ fn paint_glyph(mtm: MainThreadMarker, panel: &NSPanel, glyph: &Glyph, theme: &Cu
 /// The activation policy is `Accessory`: no Dock icon, no menu bar, but the app can
 /// still show panels and dialogs. That is exactly the posture a helper wants.
 pub fn run_app() -> ! {
+    init_app();
+    let Some(mtm) = MainThreadMarker::new() else {
+        std::process::exit(1);
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    app.run();
+    // `run` returns only after `stop`, which nothing calls; exiting is the correct
+    // end of the process either way.
+    std::process::exit(0);
+}
+
+/// Bring AppKit up far enough that the overlay may draw and a dialog may be shown.
+///
+/// This is deliberately separate from the event loop, because it must happen
+/// *before* the socket starts accepting. The other way round, a client can connect
+/// in the window between the listener binding and `finishLaunching`, read
+/// `ui_ready: false`, and be right — a check that reports a race is worse than no
+/// check. Initialising first makes the invariant hold by construction.
+pub fn init_app() {
     let Some(mtm) = MainThreadMarker::new() else {
         eprintln!("AppKit must be started from the main thread");
         std::process::exit(1);
     };
     let app = NSApplication::sharedApplication(mtm);
+    // Accessory: no Dock icon and no menu bar, but panels and modal dialogs work.
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     app.activate();
-    // `finishLaunching` is what makes the application object fully usable when it
-    // was not started through its own bundle's main entry point. Without it a modal
-    // alert has no run loop to sit in, and a panel created here never appears.
+    // `finishLaunching` is what makes the application object fully usable when it was
+    // not started through its own bundle's main entry point. Without it a modal alert
+    // has no run loop to sit in, and a panel created here never appears.
     app.finishLaunching();
-    // Only now can the overlay draw and a dialog be presented, so this is where
-    // the platform is told the UI thread is up.
-    crate::state::state().platform.mark_ui_ready();
-    app.run();
-    // `run` returns only after `stop`, which nothing calls; exiting is the correct
-    // end of the process either way.
-    std::process::exit(0);
+    // Only now can the overlay draw and a dialog be presented, so this is where the
+    // platform is told the UI thread is up.
+    if let Some(state) = crate::state::try_state() {
+        state.platform.mark_ui_ready();
+    }
 }
 
 /// Ask libdispatch to run a closure on the main queue.

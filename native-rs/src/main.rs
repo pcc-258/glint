@@ -34,6 +34,12 @@ fn main() {
         return;
     }
 
+    // AppKit first, socket second. A client that connects before `finishLaunching`
+    // would be told `ui_ready: false` and be correct, so the UI is brought up before
+    // anything can ask about it.
+    #[cfg(target_os = "macos")]
+    glint_native::overlay_macos::init_app();
+
     // The socket server owns its own thread so the main thread stays free for
     // AppKit: a modal dialog must not stop the helper from accepting connections.
     let handler: &'static (dyn Fn(&str) -> String + Send + Sync) =

@@ -84,7 +84,21 @@ fn run(method: &str, params: &Params) -> Result<Value, Error> {
         "access_grant" => access_grant(params),
         "access_revoke" => access_revoke(params),
         "access_revoke_all" => access_revoke_all(),
-        "shutdown" => Ok(serde_json::json!({ "stopping": true })),
+        "shutdown" => {
+            // The response must be written before the process goes away, so the
+            // exit is delayed rather than immediate: the caller is waiting on this
+            // line, and exiting first would look like a crash.
+            //
+            // This used to be a pure no-op, which left the old helper holding the
+            // socket after a "shutdown": the next launch found a socket that accepted
+            // and never answered, and every call after it hung to its own timeout.
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                crate::transport::cleanup();
+                std::process::exit(0);
+            });
+            Ok(serde_json::json!({ "stopping": true }))
+        }
         other => Err(Error::invalid(format!("unknown method \"{other}\""))),
     }
 }

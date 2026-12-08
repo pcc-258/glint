@@ -51,11 +51,23 @@ try {
   check('UI thread is up, so the overlay can draw', permissions.ui_ready !== false,
     `ui_ready=${permissions.ui_ready}`)
 
-  section('permissions')
   console.log(`  accessibility:    ${permissions.accessibility ? 'granted' : 'MISSING'}`)
   console.log(`  screen recording: ${permissions.screen_recording ? 'granted' : 'MISSING'}`)
   if (!permissions.accessibility) notes.push('Accessibility is missing: run "npm run smoke" again after granting it, or call glint_permissions with request:true inside DSH.')
   if (!permissions.screen_recording) notes.push('Screen Recording is missing: screenshots will fail until it is granted.')
+
+  // A shutdown that does not actually exit leaves the old process holding the socket.
+  // The next launch then finds a socket that accepts and never answers, and every call
+  // hangs to its own timeout — a regression that is invisible until you restart, so it
+  // gets asserted here rather than left to be discovered.
+  section('restart')
+  const beforePid = permissions.helper_pid
+  await client.call('shutdown').catch(() => {})
+  await new Promise((resolve) => setTimeout(resolve, 900))
+  const restarted = await client.call('permissions')
+  check('a shutdown really stops the helper', restarted.helper_pid !== beforePid,
+    `pid ${beforePid} -> ${restarted.helper_pid}`)
+  check('and the replacement is answering, not a stale socket', restarted.ui_ready !== false)
 
   section('apps')
   const apps = await client.call('list_apps', { running_only: true })

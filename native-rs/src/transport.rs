@@ -83,6 +83,19 @@ pub fn serve_stdio(handler: Handler<'_>) {
     }
 }
 
+/// Remove the socket and info file this process created.
+///
+/// A stale socket is worse than no socket: `connect` succeeds and nothing answers,
+/// so the host waits for its own timeout instead of installing a fresh helper. Every
+/// exit path calls this, including `shutdown`.
+pub fn cleanup() {
+    if let Ok(socket) = std::env::var("DSH_CU_SOCKET") {
+        let path = std::path::PathBuf::from(&socket);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}.json", path.display()));
+    }
+}
+
 /// Whether something is listening on this socket right now.
 ///
 /// A leftover socket file from a killed helper would otherwise make every call
