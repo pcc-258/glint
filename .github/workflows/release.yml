@@ -1,0 +1,113 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag to build artifacts for (e.g. v0.3.1)'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  helper:
+    name: Helper (${{ matrix.cpu }})
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Artifact names are part of the install script's contract:
+        # glint-helper-macos-<arm64|x64>.zip
+        include:
+          - cpu: arm64
+            target: arm64-apple-macosx14.0
+          - cpu: x64
+            target: x86_64-apple-macosx14.0
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile for ${{ matrix.cpu }}
+        run: |
+          swiftc \
+            -O -whole-module-optimization \
+            -target "${{ matrix.target }}" \
+            -framework Cocoa -framework CoreGraphics -framework ApplicationServices \
+            -framework ScreenCaptureKit -framework QuartzCore -framework ImageIO \
+            -framework UniformTypeIdentifiers \
+            -o "Glint" native/Sources/*.swift
+
+      - name: Assemble the bundle
+        run: |
+          STAGE="Glint.app"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/Contents/MacOS" "$STAGE/Contents/Resources"
+          cp Glint "$STAGE/Contents/MacOS/Glint"
+          cp native/Info.plist "$STAGE/Contents/Info.plist"
+          chmod +x "$STAGE/Contents/MacOS/Glint"
+
+      - name: Sign with the stable designated requirement
+        run: |
+          # No certificate: an explicit requirement naming only the bundle id is
+          # what keeps users' TCC grants across rebuilds and across machines.
+          /usr/bin/codesign --force --sign - \
+            --identifier "com.local.dsh.computer-use" \
+            --requirements '=designated => identifier "com.local.dsh.computer-use"' \
+            --entitlements native/entitlements.plist \
+            --options runtime \
+            --timestamp=none \
+            Glint.app
+
+      - name: Verify the signature and requirement
+        run: |
+          codesign --verify --deep --strict Glint.app
+          codesign -d -r- Glint.app 2>&1 | tee requirement.txt
+          grep -q 'identifier "com.local.dsh.computer-use"' requirement.txt
+
+      - name: Report the binary
+        run: |
+          file Glint.app/Contents/MacOS/Glint
+          lipo -archs Glint.app/Contents/MacOS/Glint
+
+      - name: Package
+        run: |
+          # ditto preserves resource forks and permissions; zip does not.
+          ditto -c -k --sequesterRsrc --keepParent Glint.app "glint-helper-macos-${{ matrix.cpu }}.zip"
+          ls -lh "glint-helper-macos-${{ matrix.cpu }}.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: helper-${{ matrix.cpu }}
+          path: glint-helper-macos-${{ matrix.cpu }}.zip
+          if-no-files-found: error
+
+  publish:
+    name: Publish release assets
+    needs: helper
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: List assets
+        run: ls -lh dist
+
+      - name: Upload to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          # The tag must already exist (npm version creates it). Uploading to a
+          # missing tag would silently create a release with no notes.
+          gh release view "$TAG" >/dev/null 2>&1 || {
+            echo "No release for $TAG yet; creating one."
+            gh release create "$TAG" --title "$TAG" --generate-notes
+          }
+          gh release upload "$TAG" dist/*.zip --clobber

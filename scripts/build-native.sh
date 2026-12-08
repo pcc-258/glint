@@ -1,21 +1,26 @@
 #!/bin/bash
-# Build and install the Glint native helper.
+# Build the Glint native helper from source.
 #
-# Two decisions here exist to keep the user out of the loop:
+# Used by contributors and by CI. End users normally use `npm run setup`, which
+# downloads a prebuilt, pre-signed bundle from GitHub Releases and only falls
+# back to this script when no matching artifact exists.
+#
+# Two decisions in here keep users out of the loop:
 #
 # 1. **Stable install path.** macOS keys Accessibility and Screen Recording grants
 #    to an app's identity *and* location, so the bundle is installed once to
 #    /Applications/Glint.app and updated in place from then on.
 #
 # 2. **Stable designated requirement, no certificate.** An ad-hoc signature's
-#    default designated requirement is just its cdhash, which changes on every
-#    rebuild and silently invalidates the user's grants. Signing ad-hoc with an
-#    explicit `identifier` requirement pins grants to the bundle id instead, so
-#    rebuilds preserve them — with no certificate to create, trust, or unlock, and
-#    therefore no password prompts.
+#    default requirement is just its cdhash, which changes on every rebuild and
+#    silently invalidates the user's grants. Signing ad-hoc with an explicit
+#    `identifier` requirement pins them to the bundle id, so rebuilds preserve
+#    them — with no certificate to create, trust, or unlock, and no password.
 #
 #   ./scripts/build-native.sh               build + install to /Applications
 #   ./scripts/build-native.sh --no-install  build only (into native/bin)
+#   ./scripts/build-native.sh --no-sign     build only, skip signing (CI artifacts
+#                                           are signed at packaging time instead)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -26,43 +31,55 @@ BUNDLE_ID="com.local.dsh.computer-use"
 EXECUTABLE="Glint"
 INSTALL_DIR="${DSH_CU_INSTALL_DIR:-/Applications}"
 DO_INSTALL=1
+DO_SIGN=1
 for arg in "$@"; do
-  [ "$arg" = "--no-install" ] && DO_INSTALL=0
+  case "$arg" in
+    --no-install) DO_INSTALL=0 ;;
+    --no-sign) DO_SIGN=0 ;;
+    *) echo "unknown argument: $arg" >&2; exit 2 ;;
+  esac
 done
 
 mkdir -p "$BUILD"
 
-ARCH="$(uname -m)"
-if [ "$ARCH" = "x86_64" ]; then TARGET="x86_64-apple-macosx14.0"; else TARGET="arm64-apple-macosx14.0"; fi
+# Compiler output goes here; the caller may reuse it.
+STAGE="${DSH_CU_STAGE:-$BUILD/$APP_NAME.app}"
 
-echo "==> compiling ($TARGET)"
-swiftc \
-  -O -whole-module-optimization \
-  -target "$TARGET" \
-  -framework Cocoa -framework CoreGraphics -framework ApplicationServices \
-  -framework ScreenCaptureKit -framework QuartzCore -framework ImageIO -framework UniformTypeIdentifiers \
-  -o "$BUILD/$EXECUTABLE" \
-  "$NATIVE"/Sources/*.swift
+if [ "${DSH_CU_SKIP_COMPILE:-0}" != "1" ]; then
+  ARCH="$(uname -m)"
+  if [ "$ARCH" = "x86_64" ]; then TARGET="x86_64-apple-macosx14.0"; else TARGET="arm64-apple-macosx14.0"; fi
 
-STAGE="$BUILD/$APP_NAME.app"
-echo "==> staging $APP_NAME.app"
-rm -rf "$STAGE"
-mkdir -p "$STAGE/Contents/MacOS" "$STAGE/Contents/Resources"
-cp "$BUILD/$EXECUTABLE" "$STAGE/Contents/MacOS/$EXECUTABLE"
-cp "$NATIVE/Info.plist" "$STAGE/Contents/Info.plist"
+  echo "==> compiling ($TARGET)"
+  swiftc \
+    -O -whole-module-optimization \
+    -target "$TARGET" \
+    -framework Cocoa -framework CoreGraphics -framework ApplicationServices \
+    -framework ScreenCaptureKit -framework QuartzCore -framework ImageIO -framework UniformTypeIdentifiers \
+    -o "$BUILD/$EXECUTABLE" \
+    "$NATIVE"/Sources/*.swift
 
-# The requirement names only the bundle id, so it survives any rebuild, any
-# compiler version, and any change to the binary's bytes.
-REQUIREMENT="=designated => identifier \"$BUNDLE_ID\""
+  echo "==> staging $APP_NAME.app"
+  rm -rf "$STAGE"
+  mkdir -p "$STAGE/Contents/MacOS" "$STAGE/Contents/Resources"
+  cp "$BUILD/$EXECUTABLE" "$STAGE/Contents/MacOS/$EXECUTABLE"
+  cp "$NATIVE/Info.plist" "$STAGE/Contents/Info.plist"
+else
+  echo "==> reusing staged bundle at $STAGE"
+fi
 
-echo "==> signing (ad-hoc, stable designated requirement)"
-/usr/bin/codesign --force --sign - \
-  --identifier "$BUNDLE_ID" \
-  --requirements "$REQUIREMENT" \
-  --entitlements "$NATIVE/entitlements.plist" \
-  --options runtime \
-  --timestamp=none \
-  "$STAGE"
+if [ "$DO_SIGN" = "1" ]; then
+  # The requirement names only the bundle id, so it survives any rebuild, any
+  # compiler version, and any change to the binary's bytes.
+  REQUIREMENT="=designated => identifier \"$BUNDLE_ID\""
+  echo "==> signing (ad-hoc, stable designated requirement)"
+  /usr/bin/codesign --force --sign - \
+    --identifier "$BUNDLE_ID" \
+    --requirements "$REQUIREMENT" \
+    --entitlements "$NATIVE/entitlements.plist" \
+    --options runtime \
+    --timestamp=none \
+    "$STAGE"
+fi
 
 mkdir -p "$NATIVE/bin"
 rm -rf "$NATIVE/bin/$APP_NAME.app"
@@ -81,7 +98,7 @@ if [ "$DO_INSTALL" = "1" ]; then
     -f "$TARGET_APP" >/dev/null 2>&1 || true
   echo "==> installed"
   echo "    app:     $TARGET_APP"
-  echo "    requirement: $REQUIREMENT"
+  echo "    requirement: =designated => identifier \"$BUNDLE_ID\""
 else
   echo "==> built only (no install)"
 fi

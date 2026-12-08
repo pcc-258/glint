@@ -17,24 +17,27 @@
     "native/Sources",
     "scripts",
     "cordis.patch.yml",
+    "install.sh",
     "README.md",
+    "README.zh-CN.md",
     "LICENSE",
     "CHANGELOG.md",
     "SECURITY.md",
     "CONTRIBUTING.md"
   ],
   "scripts": {
+    "setup": "node scripts/install-helper.mjs && npm run install-profile && npm run permissions",
     "build:native": "./scripts/build-native.sh",
-    "setup": "npm run build:native && npm run install-profile",
+    "install:helper": "node scripts/install-helper.mjs",
     "install-profile": "node scripts/install-profile.mjs",
     "uninstall-profile": "node scripts/install-profile.mjs --uninstall",
     "permissions": "node scripts/request-permissions.mjs",
     "check": "node scripts/check-plugin.mjs",
+    "check:schemas": "node scripts/check-schemas.mjs",
     "check:tools": "node scripts/check-tools.mjs",
     "smoke": "node scripts/smoke.mjs",
     "demo": "node scripts/demo.mjs",
-    "test": "node scripts/check-schemas.mjs && node scripts/check-plugin.mjs && node scripts/check-tools.mjs && node scripts/smoke.mjs",
-    "check:schemas": "node scripts/check-schemas.mjs"
+    "test": "node scripts/check-schemas.mjs && node scripts/check-plugin.mjs && node scripts/check-tools.mjs && node scripts/smoke.mjs"
   },
   "keywords": [
     "dsh",
