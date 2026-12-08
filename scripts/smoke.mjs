@@ -104,6 +104,10 @@ try {
     console.log(`  ${snapshot.element_count} elements, truncated=${snapshot.truncated}`)
     if (!permissions.accessibility) {
       check('tree is empty without Accessibility (expected)', snapshot.element_count === 0)
+    } else if (permissions.session_locked === true) {
+      // A locked screen hides every window from accessibility. That is correct
+      // behaviour, so a run while the Mac is asleep must not look like a regression.
+      console.log('  skip  tree: the session is locked, so macOS hides every window')
     } else {
       check('tree has elements', snapshot.element_count > 0, `${snapshot.element_count}`)
       for (const line of snapshot.tree_markdown.split('\n').slice(3, 10)) console.log(`    ${line}`)

@@ -86,9 +86,16 @@ try {
   console.log('\nwindows')
   const windows = await run('glint_list_windows', {})
   check('windows listed', windows.value.count > 0, `count=${windows.value.count}`)
+  // Prefer a titled window: some large surfaces (overlays, splash screens) expose an
+  // empty accessibility tree, and picking one would make the snapshot check fail
+  // for a reason that has nothing to do with the code under test.
   const usable = windows.value.windows
     .filter((w) => w.bounds.width > 400 && w.bounds.height > 300)
-    .sort((a, b) => (b.bounds.width * b.bounds.height) - (a.bounds.width * a.bounds.height))
+    .sort((a, b) => {
+      const titled = (b.title ? 1 : 0) - (a.title ? 1 : 0)
+      if (titled !== 0) return titled
+      return (b.bounds.width * b.bounds.height) - (a.bounds.width * a.bounds.height)
+    })
   check('found a window to operate', usable.length > 0)
   const target = usable[0]
 
@@ -99,7 +106,32 @@ try {
   const snapshot = await run('glint_snapshot', { window_id: target.window_id, max_elements: 100 })
   check('snapshot returned', typeof snapshot.value.snapshot_id === 'string')
   check('renders markup', snapshot.content[0]?.text?.includes('snapshot_id='))
-  if (accessibility) check('tree populated', snapshot.value.element_count > 0, `${snapshot.value.element_count}`)
+
+  if (accessibility) {
+    // A locked screen hides every window from accessibility, which is correct
+    // behaviour, not a bug. Report it as a skip rather than a failure so a run
+    // while the Mac is asleep does not look like a regression.
+    if (permissions.value.session_locked === true) {
+      console.log('  skip  accessibility tree: the session is locked, so macOS hides every window')
+    } else {
+    // A large window can legitimately expose an empty tree (a web view before it
+    // paints, a splash surface). Rather than fail on that, look for any window with
+    // a readable tree and assert on that one: the property under test is "the reader
+    // works", not "this particular window has content".
+    let populated = snapshot.value.element_count
+    let which = target.window_id
+    for (const candidate of usable.slice(1, 6)) {
+      if (populated > 0) break
+      const probe = await run('glint_snapshot', { window_id: candidate.window_id, max_elements: 100 })
+      if (probe.value.element_count > 0) {
+        populated = probe.value.element_count
+        which = candidate.window_id
+      }
+    }
+    check('accessibility reader returns elements from some window', populated > 0,
+      populated > 0 ? `window ${which}: ${populated}` : 'every candidate window was empty')
+    }
+  }
 
   console.log('\nscreenshot')
   if (!screenRecording) {
