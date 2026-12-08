@@ -32,11 +32,9 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install the Swift toolchain
-        # No version inputs: the action's own defaults are the combination it
-        # maintains. Every explicit tag tried resolved to an asset that 404'd.
+        # Truly no inputs: every explicit version/tag produced an asset URL that
+        # 404'd. With no inputs the action uses the release it tests against.
         uses: compnerd/gha-setup-swift@main
-        with:
-          swift-version: '6.1'
 
       - name: Path check
         shell: pwsh
