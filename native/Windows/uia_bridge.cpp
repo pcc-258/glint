@@ -121,7 +121,7 @@ std::string controlTypeName(long type) {
 
 bool hasPattern(IUIAutomationElement* element, int patternId) {
     IUnknown* raw = nullptr;
-    if (SUCCEEDED(element->GetCurrentPattern(static_cast<UIA_PATTERN_ID>(patternId), &raw))
+    if (SUCCEEDED(element->GetCurrentPattern(patternId, &raw))
         && raw != nullptr) {
         raw->Release();
         return true;
@@ -138,17 +138,14 @@ GlintUiaElement describeElement(IUIAutomationElement* element, int index, int de
     entry.depth = depth;
     entry.parentIndex = parentIndex;
 
-    UIA_WindowControlTypeId;  // keep the header reference explicit for readers
-
-    long controlType = 0;
+    CONTROLTYPEID controlType = 0;
     if (SUCCEEDED(element->get_CurrentControlType(&controlType))) {
         entry.role = dupe(controlTypeName(controlType));
     }
 
-    UIA_AUTOMATION_ELEMENT_ID id = nullptr;
-    element->get_CurrentAutomationId(&id);
-    if (id != nullptr) {
-        entry.subrole = dupe(takeBstr(id));
+    BSTR automationId = nullptr;
+    if (SUCCEEDED(element->get_CurrentAutomationId(&automationId)) && automationId != nullptr) {
+        entry.subrole = dupe(takeBstr(automationId));
     }
 
     BSTR name = nullptr;
@@ -156,13 +153,15 @@ GlintUiaElement describeElement(IUIAutomationElement* element, int index, int de
         entry.name = dupe(takeBstr(name));
     }
 
-    VARIANT_BOOL enabled = VARIANT_TRUE;
-    element->get_CurrentIsEnabled(&enabled);
-    entry.enabled = (enabled == VARIANT_TRUE) ? 1 : 0;
+    BOOL enabled = TRUE;
+    if (SUCCEEDED(element->get_CurrentIsEnabled(&enabled))) {
+        entry.enabled = enabled ? 1 : 0;
+    }
 
-    VARIANT_BOOL focused = VARIANT_FALSE;
-    element->get_CurrentHasKeyboardFocus(&focused);
-    entry.focused = (focused == VARIANT_TRUE) ? 1 : 0;
+    BOOL focused = FALSE;
+    if (SUCCEEDED(element->get_CurrentHasKeyboardFocus(&focused))) {
+        entry.focused = focused ? 1 : 0;
+    }
 
     RECT bounds{};
     if (SUCCEEDED(element->get_CurrentBoundingRectangle(&bounds))) {
@@ -365,7 +364,7 @@ int32_t glint_uia_perform(void* hwnd, int32_t index, const char* action) {
 
     IUIAutomationElement* element =
         elementAtIndex(automation, static_cast<HWND>(hwnd), index, 4000, 64);
-    if (element == nullptr) return E_NOTFOUND;
+    if (element == nullptr) return E_FAIL;
 
     std::string name(action);
     std::transform(name.begin(), name.end(), name.begin(),
@@ -439,7 +438,7 @@ int32_t glint_uia_set_value(void* hwnd, int32_t index, const char* value) {
 
     IUIAutomationElement* element =
         elementAtIndex(automation, static_cast<HWND>(hwnd), index, 4000, 64);
-    if (element == nullptr) return E_NOTFOUND;
+    if (element == nullptr) return E_FAIL;
 
     IUnknown* raw = nullptr;
     HRESULT result = E_NOTIMPL;
