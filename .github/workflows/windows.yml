@@ -46,7 +46,7 @@ jobs:
           # swiftc.exe links against the MSVC runtime and needs INCLUDE/LIB/PATH from
           # Visual Studio. Without this it fails to start and prints nothing, which is
           # exactly what earlier runs showed. vswhere ships on the runner image.
-          $vswhere = "$env:ProgramFiles(x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           if (-not (Test-Path $vswhere)) { Write-Host "::warning::vswhere not found"; exit 0 }
           $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           if (-not $vs) { Write-Host "::warning::no MSVC toolset found"; exit 0 }
@@ -75,7 +75,7 @@ jobs:
           # survive into this step, vswhere finds it directly.
           $cl = (Get-Command cl.exe -ErrorAction SilentlyContinue).Source
           if (-not $cl) {
-            $vswhere = "$env:ProgramFiles(x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+            $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
             $vs = & $vswhere -latest -products * -property installationPath
             $cl = Get-ChildItem "$vs\VC\Tools\MSVC" -Recurse -Filter 'cl.exe' -ErrorAction SilentlyContinue |
               Where-Object { $_.FullName -match 'Hostx64\\x64' } |
