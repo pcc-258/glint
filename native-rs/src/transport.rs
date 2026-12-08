@@ -16,6 +16,57 @@
 /// response means "nothing to say"; the connection stays open.
 pub type Handler<'a> = &'a (dyn Fn(&str) -> String + Send + Sync);
 
+/// Remove the socket and info file this process created.
+///
+/// A stale socket is worse than no socket: `connect` succeeds and nothing answers, so
+/// the host waits for its own timeout instead of installing a fresh helper. Every exit
+/// path calls this, including `shutdown`.
+///
+/// On Windows there is no socket to remove; the function still exists so call sites do
+/// not need a platform conditional of their own.
+pub fn cleanup() {
+    #[cfg(unix)]
+    if let Ok(socket) = std::env::var("DSH_CU_SOCKET") {
+        let path = std::path::PathBuf::from(&socket);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}.json", path.display()));
+    }
+}
+
+/// Speak over stdin/stdout until stdin closes.
+///
+/// This is the only transport on Windows, and it is the correct one there: the unix
+/// socket exists purely so macOS can attribute TCC to the app's own bundle identity,
+/// and Windows has no equivalent responsibility problem. Spawning the helper directly
+/// and talking over pipes is simpler and has nothing to attribute.
+pub fn serve_stdio(handler: Handler<'_>) {
+    use std::io::{BufRead, BufReader, Write};
+
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    let mut reader = BufReader::new(stdin.lock());
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let trimmed = line.trim_end();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let payload = handler(trimmed);
+        if payload.is_empty() {
+            continue;
+        }
+        if stdout.write_all(payload.as_bytes()).is_err() {
+            break;
+        }
+        let _ = stdout.flush();
+    }
+}
+
 #[cfg(unix)]
 pub fn serve(path: &std::path::Path, handler: Handler<'_>) -> std::io::Result<()> {
     use std::io::{BufRead, BufReader, Write};
@@ -52,48 +103,6 @@ pub fn serve(path: &std::path::Path, handler: Handler<'_>) -> std::io::Result<()
         }
     }
     Ok(())
-}
-
-#[cfg(unix)]
-pub fn serve_stdio(handler: Handler<'_>) {
-    use std::io::{BufRead, BufReader, Write};
-
-    let stdin = std::io::stdin();
-    let mut stdout = std::io::stdout();
-    let mut reader = BufReader::new(stdin.lock());
-    let mut line = String::new();
-    loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
-        }
-        let trimmed = line.trim_end();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let payload = handler(trimmed);
-        if payload.is_empty() {
-            continue;
-        }
-        if stdout.write_all(payload.as_bytes()).is_err() {
-            break;
-        }
-        let _ = stdout.flush();
-    }
-}
-
-/// Remove the socket and info file this process created.
-///
-/// A stale socket is worse than no socket: `connect` succeeds and nothing answers,
-/// so the host waits for its own timeout instead of installing a fresh helper. Every
-/// exit path calls this, including `shutdown`.
-pub fn cleanup() {
-    if let Ok(socket) = std::env::var("DSH_CU_SOCKET") {
-        let path = std::path::PathBuf::from(&socket);
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(format!("{}.json", path.display()));
-    }
 }
 
 /// Whether something is listening on this socket right now.

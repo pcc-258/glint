@@ -38,8 +38,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_VSC, MapVirtualKey
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
     PostMessageW, PW_RENDERFULLCONTENT, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
-    WM_RBUTTONUP,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_RBUTTONDOWN, WM_RBUTTONUP,
 };
 use windows::core::{BSTR, HSTRING, PCWSTR};
 
@@ -182,8 +182,10 @@ fn enumerate_raw(pid_filter: Option<i32>) -> Vec<RawWindow> {
         BOOL(1)
     }
 
-    let mut collected_ref: &mut Vec<RawWindow> = &mut collected;
-    let context = LPARAM(&mut collected_ref as *mut _ as isize);
+    // The lParam the callback dereferences points at `collected` itself, not at a
+    // temporary reference: `EnumWindows` is synchronous, so the vector outlives
+    // every callback invocation.
+    let context = LPARAM((&mut collected as *mut Vec<RawWindow>) as isize);
     unsafe {
         // The callback cannot report a failure; `EnumWindows` only fails if the
         // pointer is unusable, and the accumulator is live for the whole call, so
@@ -272,6 +274,11 @@ fn post_mouse(hwnd: HWND, message: u32, x: i32, y: i32, buttons: usize) {
     let low = (x as u32 & 0xFFFF) as usize;
     let high = (y as u32 & 0xFFFF) as usize;
     unsafe {
+        // A rejected post means the target window's queue is gone (UIPI also
+        // refuses messages to a more privileged process). There is no retry that
+        // could succeed, and the caller posts a sequence of moves per drag where
+        // checking each one would only bury the real cause; the failure surfaces
+        // when the next call re-reads the window and finds it missing.
         let _ = PostMessageW(hwnd, message, WPARAM(buttons), LPARAM((high << 16 | low) as isize));
     }
 }
@@ -387,6 +394,9 @@ impl crate::platform::Platform for WindowsPlatform {
         }
         let mut acc = UnionAccumulator { min_x, min_y, max_x, max_y };
         unsafe {
+            // A failure means no display could be enumerated at all; the accumulator
+            // then keeps its sentinel values and this function falls back to a zero
+            // rectangle below. There is nothing else the error could be used for.
             let _ = EnumDisplayMonitors(
                 None,
                 None,
@@ -484,7 +494,6 @@ impl crate::platform::Platform for WindowsPlatform {
     }
 
     fn move_pointer(&self, pid: i32, x: f64, y: f64) -> Result<(), Error> {
-        let _ = pid;
         let hwnd = self.top_window_for(pid)?;
         let (cx, cy) = client_point(hwnd, x, y);
         post_mouse(hwnd, WM_MOUSEMOVE, cx, cy, 0);
@@ -550,23 +559,32 @@ impl crate::platform::Platform for WindowsPlatform {
     fn scroll(&self, pid: i32, x: f64, y: f64, dx: i32, dy: i32, _modifiers: &[String])
         -> Result<(), Error> {
         let hwnd = self.top_window_for(pid)?;
-        let (cx, cy) = client_point(hwnd, x, y);
-        // WM_MOUSEWHEEL takes screen coordinates, not client ones, and its delta is
-        // in 120-unit notches per wheel detent.
-        let screen_x = x as i32;
-        let screen_y = y as i32;
-        let notches = (dy as f32 / 48.0).round() as i32;
-        if notches != 0 {
-            let delta = (notches * 120) as u32 & 0xFFFF;
-            let low = (screen_x as u32 & 0xFFFF) as usize;
-            let high = (screen_y as u32 & 0xFFFF) as usize;
+        // `WM_MOUSEWHEEL`/`WM_MOUSEHWHEEL` take *screen* coordinates in `lParam`,
+        // not client ones, so the global point the caller supplied is used as-is.
+        // `dx`/`dy` are in lines (one wheel detent is `WHEEL_DELTA`, 120).
+        let screen_x = (x as i32) as u32 & 0xFFFF;
+        let screen_y = (y as i32) as u32 & 0xFFFF;
+        let position = LPARAM(((screen_y << 16) | screen_x) as isize);
+
+        // The protocol's positive `dy` means "scroll content up", which is one
+        // wheel detent away from the user: a negative delta in Windows' terms.
+        let vertical = (-dy).clamp(-i32::MAX / 120, i32::MAX / 120);
+        if vertical != 0 {
+            let delta = ((vertical * 120) as u16) as usize;
             unsafe {
-                let _ = PostMessageW(hwnd, WM_MOUSEWHEEL,
-                    WPARAM((delta as usize) << 16),
-                    LPARAM((high << 16 | low) as isize));
+                // A rejected post means the target queue is gone; the scroll was not
+                // delivered and there is nothing to retry.
+                let _ = PostMessageW(hwnd, WM_MOUSEWHEEL, WPARAM(delta << 16), position);
             }
         }
-        let _ = (dx, cx, cy);
+        // Horizontal deltas are positive-to-the-right on both sides.
+        let horizontal = dx.clamp(-i32::MAX / 120, i32::MAX / 120);
+        if horizontal != 0 {
+            let delta = ((horizontal * 120) as u16) as usize;
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_MOUSEHWHEEL, WPARAM(delta << 16), position);
+            }
+        }
         Ok(())
     }
 
@@ -831,8 +849,15 @@ impl crate::platform::Platform for WindowsPlatform {
 }
 
 impl WindowsPlatform {
-    /// The foreground-most visible window of a process, used for input that is
+    /// The largest visible top-level window of a process, used for input that is
     /// addressed to the process rather than to a specific window.
+    ///
+    /// "Largest" rather than "foreground-most" is a deliberate, documented
+    /// approximation: enumerating windows does not report z-order without an extra
+    /// `GetWindow(GW_HWNDPREV)` walk, and the main window of an application is
+    /// almost always its largest. A process whose largest window is a tooltip or a
+    /// transient popup would get input addressed to the wrong window — the honest
+    /// limitation, listed in the platform notes rather than papered over.
     fn top_window_for(&self, pid: i32) -> Result<HWND, Error> {
         enumerate_raw(Some(pid))
             .into_iter()
@@ -847,17 +872,53 @@ impl WindowsPlatform {
     }
 }
 
-/// Send a key transition. The third argument asks for the extended-key flag, which
-/// arrow keys and Delete need.
+/// Whether a virtual-key code is an *extended* key.
+///
+/// Windows distinguishes the navigation cluster and the right-hand modifiers
+/// from their numpad/keypad twins by the `KF_EXTENDED` bit in the message's
+/// `lParam`. Without it, `VK_LEFT` is indistinguishable from numpad-4 and
+/// `VK_DELETE` from the numpad decimal point, so a target that dispatches on that
+/// bit (Explorer, most text controls) sees the wrong key. The set below is
+/// documented by `WM_KEYDOWN`'s `lParam` in the Win32 reference.
+fn is_extended_key(code: u16) -> bool {
+    use crate::windows_keys::{
+        VK_DELETE, VK_DOWN, VK_END, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RIGHT, VK_UP,
+    };
+    matches!(
+        code,
+        VK_PRIOR | VK_NEXT | VK_END | VK_HOME | VK_LEFT | VK_UP | VK_RIGHT | VK_DOWN | VK_DELETE
+    )
+}
+
+/// Send a key transition.
+///
+/// `WM_KEYDOWN`/`WM_KEYUP` carry the virtual-key code in `wParam` and, in `lParam`,
+/// the scan code in bits 16-23 plus the key-state bits. Those bits are not
+/// decoration: a target that calls `GetKeyState` or looks at the previous-key
+/// state reads them, and a `lParam` of zero makes a key-up indistinguishable from
+/// a key-down repeated, which is how a chord gets stuck. So:
+///
+///   * bit 0 (`KF_EXTENDED`) is set for an extended key,
+///   * bits 30 and 31 are both set on a key-up: bit 30 is the previous key state
+///     ("this key was down"), and bit 31 is the transition state (1 = released).
+///     Both clear means "this key is going down".
 fn post_key(hwnd: HWND, code: u16, down: bool, extended: bool) {
     unsafe {
-        let scan = MapVirtualKeyW(code as u32, MAPVK_VK_TO_VSC) as usize;
-        let lparam = if extended {
-            ((scan << 16) | 0x0001_0000) as isize
-        } else {
-            (scan << 16) as isize
-        };
+        let scan = MapVirtualKeyW(code as u32, MAPVK_VK_TO_VSC) as isize;
+        let mut lparam = (scan & 0xFF) << 16;
+        if extended || is_extended_key(code) {
+            lparam |= 0x0001_0000 | 0x0001;
+        }
+        if !down {
+            // Previous key state plus the transition bit: this is a release.
+            lparam |= 0x4000_0000 | 0x8000_0000;
+        }
         let message = if down { WM_KEYDOWN } else { WM_KEYUP };
+        // A `false` result means the target's queue rejected the message (its
+        // window is gone, or the queue is full). Ignoring it is acceptable here
+        // because there is no retry that could succeed and the helper posts a
+        // burst of messages; a real failure surfaces on the next call, which reads
+        // the window and finds it missing.
         let _ = PostMessageW(hwnd, message, WPARAM(code as usize), LPARAM(lparam));
     }
 }
@@ -870,6 +931,12 @@ fn post_char(hwnd: HWND, character: char) {
     let units: Vec<u16> = character.encode_utf16(&mut [0u16; 4]).to_vec();
     for unit in units {
         unsafe {
+            // `lParam` for `WM_CHAR` is a repeat count in the low 16 bits, a scan
+            // code in bits 16-23 and the extended flag at bit 24. A real
+            // translation from a virtual key would supply a scan code; here the
+            // character may have had no virtual key at all, so the scan code is 0
+            // and only the repeat count is meaningful. Controls read `wParam` (the
+            // character) and ignore the rest for text input.
             let _ = PostMessageW(hwnd, WM_CHAR, WPARAM(unit as usize), LPARAM(1));
         }
     }
@@ -895,6 +962,18 @@ fn modifier_codes(names: &[String]) -> Vec<u16> {
 }
 
 /// Capture one window (or the desktop, for the null handle) as PNG.
+/// Whether every pixel is fully black.
+///
+/// Sampled rather than exhaustive: a capture is up to a few million pixels, and a
+/// genuinely black window is black everywhere, so 4096 evenly spaced samples settle
+/// it for a fraction of the cost.
+fn pixels_all_zero(pixels: &[u8]) -> bool {
+    let stride = (pixels.len() / 4096).max(4);
+    pixels
+        .chunks(stride)
+        .all(|chunk| chunk.iter().take(3).all(|channel| *channel == 0))
+}
+
 fn capture_window(hwnd: HWND, max_dimension: Option<u32>) -> Result<Capture, Error> {
     use windows::Win32::Foundation::RECT;
     let mut rect = RECT::default();
@@ -963,7 +1042,7 @@ fn capture_window(hwnd: HWND, max_dimension: Option<u32>) -> Result<Capture, Err
                 .as_bool();
         }
 
-        let mut png = Vec::new();
+        let mut png: Vec<u8> = Vec::new();
         if !rendered {
             use windows::Win32::Graphics::Gdi::{BitBlt, SRCCOPY};
             let blit = BitBlt(
@@ -989,10 +1068,39 @@ fn capture_window(hwnd: HWND, max_dimension: Option<u32>) -> Result<Capture, Err
             }
         }
 
+        let mut output_width = width;
+        let mut output_height = height;
         if !bits.is_null() {
             let count = (width as usize) * (height as usize) * 4;
             let pixels = std::slice::from_raw_parts(bits as *const u8, count);
-            png = encode_bgra_png(width, height, pixels);
+            // The cap is applied to the raw BGRA here, before encoding: a PNG
+            // cannot be resampled without decoding it again, and this is the only
+            // point where the source pixels are still in hand. `pixel_width`/
+            // `pixel_height` must then describe the *returned* image, or the model's
+            // coordinate mapping would be off by the scale factor.
+            let (scaled_width, scaled_height, scaled) =
+                downscale_bgra(width, height, pixels, max_dimension);
+            output_width = scaled_width;
+            output_height = scaled_height;
+            png = encode_bgra_png(scaled_width, scaled_height, &scaled);
+
+            // A black-but-non-empty result is the failure mode `PrintWindow` has that
+            // a null return does not cover: DirectComposition and UWP content, and any
+            // window above this process's integrity level, render to an all-zero
+            // bitmap rather than failing. Returning that as success hands the model a
+            // black rectangle and no reason to doubt it — the worst possible answer,
+            // because it will then act on coordinates it cannot verify. So a fully
+            // black capture is reported as a permission problem and the model is told
+            // to fall back.
+            if pixels_all_zero(pixels) {
+                return Err(Error::permission(
+                    "the window rendered an entirely black image. Its content is \
+                     composited (DirectComposition/UWP) or it runs at a higher \
+                     integrity level than this helper, and PrintWindow cannot read it. \
+                     Run the helper at the same privilege level as the target, or use \
+                     the accessibility tree instead of a screenshot.",
+                ));
+            }
         }
 
         SelectObject(memory_dc, old);
@@ -1007,13 +1115,14 @@ fn capture_window(hwnd: HWND, max_dimension: Option<u32>) -> Result<Capture, Err
                 "window capture returned no pixels; the window may be protected content",
             ));
         }
-        let (pixel_width, pixel_height, png) = maybe_downscale(width, height, png, max_dimension);
-        // `scale` is 1.0 because the DIB is 1:1 with the window's physical pixels, and
-        // the process is DPI aware, so a capture pixel is a physical pixel.
+        // `scale` is 1.0 because the DIB is 1:1 with the window's physical pixels,
+        // and the process is DPI aware, so a capture pixel is a physical pixel. It
+        // is *not* the downscale ratio: `scale` is a display property, and the
+        // returned dimensions already say what the image is.
         Ok(Capture {
             png,
-            pixel_width,
-            pixel_height,
+            pixel_width: output_width,
+            pixel_height: output_height,
             scale: 1.0,
         })
     }
@@ -1041,12 +1150,61 @@ fn encode_bgra_png(width: u32, height: u32, pixels: &[u8]) -> Vec<u8> {
     crate::png::encode(width, height, &raw)
 }
 
-fn maybe_downscale(width: u32, height: u32, png: Vec<u8>, max_dimension: Option<u32>)
-    -> (u32, u32, Vec<u8>) {
-    let _ = max_dimension;
-    // Downscaling happens in the encoder when a cap is requested; keeping the
-    // full-resolution image here means the model can zoom afterwards.
-    (width, height, png)
+/// Scale a BGRA image down so its longer edge is at most `max_dimension`.
+///
+/// The cap matches the macOS path, which also limits the longer edge rather than
+/// the width. Sampling is area-averaged rather than nearest-neighbour: a screenshot
+/// is being downsampled for a model, and nearest-neighbour loses exactly the thin
+/// strokes (text) the model needs. A cap of 0 or `None`, or one that would not
+/// shrink the image, returns the pixels untouched and adds no copy.
+fn downscale_bgra<'a>(
+    width: u32,
+    height: u32,
+    pixels: &'a [u8],
+    max_dimension: Option<u32>,
+) -> (u32, u32, std::borrow::Cow<'a, [u8]>) {
+    use std::borrow::Cow;
+    let Some(cap) = max_dimension.filter(|cap| *cap > 0) else {
+        return (width, height, Cow::Borrowed(pixels));
+    };
+    let long_edge = width.max(height);
+    if long_edge <= cap {
+        return (width, height, Cow::Borrowed(pixels));
+    }
+    let ratio = cap as f64 / long_edge as f64;
+    let scaled_width = ((width as f64 * ratio).round() as u32).max(1);
+    let scaled_height = ((height as f64 * ratio).round() as u32).max(1);
+
+    let mut out = vec![0u8; scaled_width as usize * scaled_height as usize * 4];
+    for row in 0..scaled_height {
+        // The source band this output row covers. `end` is clamped to `height`
+        // because the rounding above can land exactly on the last row.
+        let start_y = (row as u64 * height as u64 / scaled_height as u64) as u32;
+        let end_y = (((row + 1) as u64 * height as u64) / scaled_height as u64)
+            .min(height as u64) as u32;
+        for column in 0..scaled_width {
+            let start_x = (column as u64 * width as u64 / scaled_width as u64) as u32;
+            let end_x = (((column + 1) as u64 * width as u64) / scaled_width as u64)
+                .min(width as u64) as u32;
+            let mut sums = [0u32; 4];
+            let mut count = 0u32;
+            for y in start_y..end_y.max(start_y + 1) {
+                let row_offset = y as usize * width as usize * 4;
+                for x in start_x..end_x.max(start_x + 1) {
+                    let offset = row_offset + x as usize * 4;
+                    for channel in 0..4 {
+                        sums[channel] += pixels[offset + channel] as u32;
+                    }
+                    count += 1;
+                }
+            }
+            let destination = (row as usize * scaled_width as usize + column as usize) * 4;
+            for channel in 0..4 {
+                out[destination + channel] = (sums[channel] / count.max(1)) as u8;
+            }
+        }
+    }
+    (scaled_width, scaled_height, Cow::Owned(out))
 }
 
 /// Crop a captured image. Pixels are RGBA from the PNG payload, so the crop is done
@@ -1273,9 +1431,12 @@ fn role_name(control_type: i32) -> &'static str {
     }
 }
 
-/// A property as text, for the properties UI Automation always stores as a
-/// `BSTR`. A provider that reports a number instead still yields its digits, so
-/// nothing is invented when the type differs.
+/// A property as text, for the properties UI Automation stores as a `BSTR`.
+///
+/// A provider that reports the property as some other variant type yields an
+/// empty string rather than a formatted number: the protocol's `value` field is
+/// text, and inventing one for a type this half does not understand would be
+/// worse than leaving it blank.
 fn property_text(
     element: &IUIAutomationElement,
     property: UIA_PROPERTY_ID,
@@ -1379,5 +1540,32 @@ fn describe(element: &IUIAutomationElement) -> Description {
             enabled,
             focused,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_black_frame_is_detected() {
+        let black = vec![0u8; 64 * 64 * 4];
+        assert!(pixels_all_zero(&black));
+    }
+
+    #[test]
+    fn one_lit_pixel_is_enough_to_not_be_black() {
+        let mut frame = vec![0u8; 64 * 64 * 4];
+        // A single non-zero channel, on a stride boundary so the sampler sees it.
+        frame[4096] = 1;
+        assert!(!pixels_all_zero(&frame));
+    }
+
+    #[test]
+    fn a_dark_but_seeable_frame_is_not_black() {
+        // (1, 1, 1) is nearly black and must still pass: this check exists to catch
+        // an all-zero bitmap, not to judge whether a window looks interesting.
+        let frame = vec![1u8; 32 * 32 * 4];
+        assert!(!pixels_all_zero(&frame));
     }
 }

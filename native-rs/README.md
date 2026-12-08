@@ -50,9 +50,34 @@ so TCC grants survive every rebuild. Confirmed on a live machine:
 - `npm test` green: schemas, static checks, plugin load, real tool execute, smoke
 
 **Windows: typechecked, not run.** `cargo check --target x86_64-pc-windows-msvc`
-passes against the real `windows` 0.58 API, and CI compiles the actual target on
-`windows-latest`. Nothing here has sent a message to a real window on a real Windows
-machine. Treat behaviour as unverified; the API usage is checked.
+passes against the real `windows` 0.58 API for the whole crate, including tests, and
+CI compiles the actual target on `windows-latest`. Nothing here has sent a message to
+a real window on a real Windows machine. Treat behaviour as unverified; the API usage
+is checked.
+
+### What Windows cannot do, stated up front
+
+These are platform facts, not gaps to be filled later:
+
+- **A target that reads `GetKeyState` will not see our modifiers.** `PostMessage`
+  changes no thread key state, so Ctrl-click multi-select in a list or tree control
+  will not see the Ctrl we pressed. The only fixes are `SendInput` (which types into
+  whatever has focus — the exact behaviour this product exists to avoid) or
+  `AttachThreadInput`. Neither is acceptable, so this is a limit.
+- **`WM_MOUSEWHEEL` posted to a background window is often dropped.** Apps that
+  route wheel input through `WM_INPUT` ignore the composed message.
+- **`PrintWindow` cannot read composited or higher-integrity windows.** It returns an
+  all-black bitmap rather than failing, so a fully black capture is now reported as a
+  `PERMISSION_REQUIRED` error telling the model to use the accessibility tree
+  instead. A near-black window is still returned normally.
+- **`raise_window` reports that the call succeeded, not that the window is on top.**
+  Windows enforces foreground z-order rules against a non-foreground process.
+- **Input goes to the process's largest visible window**, not its foreground one:
+  `EnumWindows` gives no z-order. An app whose largest window is a dialog gets input
+  at that dialog.
+- **`backing_scale` is the system DPI**, not the per-monitor DPI, so a mixed-DPI
+  desktop (100% + 200%) reports the wrong ratio. Coordinates themselves are physical
+  pixels and correct; only that one reported number is approximate.
 
 ## The shared half
 

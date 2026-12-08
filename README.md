@@ -263,7 +263,7 @@ command. There is no Swift in the build path any more.
 | Platform | State |
 | --- | --- |
 | macOS | Complete and verified end to end: install, capture, accessibility, background input, overlay, tiers, scopes |
-| Windows | Written and typechecked against the real Win32 API, but **not run**. See [native-rs/README.md](native-rs/README.md) for exactly what is proven |
+| Windows | Written and typechecked against the real Win32 API for the whole crate, but **not run**. The platform limits are listed in [native-rs/README.md](native-rs/README.md) |
 | Linux | **Out of scope, by decision.** X11 has no per-window input injection: only XTEST exists, and it necessarily moves the real pointer, which contradicts this project's core constraint. There is no version of Linux support that satisfies it |
 
 The native layer is one Rust crate, `native-rs/`. Its platform-neutral half — the

@@ -76,8 +76,19 @@ pub fn modifier_keys(chord: &Chord) -> Vec<Vk> {
         // that learned `cmd+c` on macOS still gets a copy.
         keys.push(VK_CONTROL);
     }
-    keys.dedup();
-    keys
+    // `dedup` only removes *consecutive* duplicates, and Command and Control both
+    // map to `VK_CONTROL` at different positions in the chord (Control first,
+    // Command last), so `cmd+ctrl+c` or `shift+cmd` would otherwise push
+    // `VK_CONTROL` twice and send two key-downs for one press. Filtering against
+    // what is already there keeps each code appearing exactly once, in the order
+    // Windows expects to see the modifiers.
+    let mut unique = Vec::with_capacity(4);
+    for key in keys {
+        if !unique.contains(&key) {
+            unique.push(key);
+        }
+    }
+    unique
 }
 
 #[cfg(test)]
@@ -95,6 +106,21 @@ mod tests {
     fn cmd_maps_to_control() {
         let chord = parse_chord("cmd+c").expect("chord");
         assert_eq!(modifier_keys(&chord), vec![VK_CONTROL]);
+    }
+
+    #[test]
+    fn cmd_and_control_do_not_repeat() {
+        // Both Command and Control mean VK_CONTROL here, so a chord naming both
+        // must still press it once.
+        let chord = parse_chord("ctrl+cmd+c").expect("chord");
+        assert_eq!(modifier_keys(&chord), vec![VK_CONTROL]);
+    }
+
+    #[test]
+    fn modifiers_keep_their_order() {
+        let chord = parse_chord("shift+ctrl+a").expect("chord");
+        // Control, then Shift: the order a real keyboard chords them in.
+        assert_eq!(modifier_keys(&chord), vec![VK_CONTROL, VK_SHIFT]);
     }
 
     #[test]
