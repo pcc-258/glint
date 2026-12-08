@@ -40,41 +40,55 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Unpack the Swift toolchain
+      - name: Install the Swift toolchain
         shell: pwsh
         run: |
-          # The .zip build is a plain archive: no bootstrapper, no installer, nothing
-          # that can fail silently or need a desktop session. Every .exe path tried
-          # before this either 404'd or refused to run on the runner.
+          # 94 MB, HTTP 200. Earlier runs downloaded a 543 MB redirect error page,
+          # which is why every extraction attempt failed on content rather than on
+          # approach.
           $version = '6.1'
-          $archive = "https://download.swift.org/swift-$version-release/windows10/swift-$version-RELEASE/swift-$version-RELEASE-windows10.zip"
-          Write-Host "artifact: $archive"
+          $artifact = "https://download.swift.org/swift-$version-release/windows10/swift-$version-RELEASE/swift-$version-RELEASE-windows10.exe"
+          $exe = Join-Path $env:RUNNER_TEMP 'swift-setup.exe'
+          Write-Host "artifact: $artifact"
 
-          $zipPath = Join-Path $env:RUNNER_TEMP 'swift.zip'
           try {
-            Invoke-WebRequest -Uri $archive -OutFile $zipPath -MaximumRedirection 5
+            Invoke-WebRequest -Uri $artifact -OutFile $exe -MaximumRedirection 0 -ErrorAction Stop
           } catch {
-            # Reported, not thrown: the job is advisory and a clear reason is more
-            # useful than a stack trace.
-            Write-Host "::warning::toolchain download failed: $($_.Exception.Message)"
-            Write-Host "SKIP_TOOLCHAIN=1" | Out-File -FilePath $env:GITHUB_ENV -Append
-            exit 0
+            # A 302 is expected for some mirror paths; follow it explicitly instead of
+            # letting Invoke-WebRequest chase it into a redirect body.
+            if ($_.Exception.Response.StatusCode.value__ -eq 302) {
+              $location = $_.Exception.Response.Headers.Location
+              Write-Host "redirect: $location"
+              Invoke-WebRequest -Uri $location -OutFile $exe
+            } else {
+              throw
+            }
           }
-          Write-Host "downloaded $([math]::Round((Get-Item $zipPath).Length / 1MB)) MB"
+          $size = [math]::Round((Get-Item $exe).Length / 1MB)
+          Write-Host "downloaded $size MB"
+          if ($size -lt 50) { throw "download looks wrong ($size MB); expected about 94" }
 
-          $target = Join-Path $env:RUNNER_TEMP 'swift'
-          Expand-Archive -Path $zipPath -DestinationPath $target -Force
-          Write-Host "unpacked to $target"
+          # A WiX burn bootstrapper: /layout writes its MSI payload to disk, which can
+          # then be installed quietly in sequence with no desktop session.
+          $layout = Join-Path $env:RUNNER_TEMP 'swift-layout'
+          New-Item -ItemType Directory -Force -Path $layout | Out-Null
+          $out = & $exe /layout $layout /quiet /norestart 2>&1
+          $code = $LASTEXITCODE
+          $out | ForEach-Object { Write-Host "  $_" }
+          Write-Host "layout exit: $code"
+          Get-ChildItem $layout | Select-Object -First 10 | ForEach-Object { Write-Host "  $($_.Name)" }
 
-          $swiftc = Get-ChildItem $target -Recurse -Filter 'swiftc.exe' -ErrorAction SilentlyContinue |
+          $msis = Get-ChildItem $layout -Filter '*.msi' -Recurse
+          if ($msis.Count -eq 0) { throw "no MSI in the layout" }
+          foreach ($msi in $msis) {
+            Write-Host "installing $($msi.Name)"
+            Start-Process msiexec.exe -ArgumentList "/i `"$($msi.FullName)`" /quiet /norestart" -Wait
+          }
+
+          $swiftc = Get-ChildItem 'C:\Library' -Recurse -Filter 'swiftc.exe' -ErrorAction SilentlyContinue |
             Select-Object -First 1
-          if ($null -eq $swiftc) {
-            Write-Host "top level of the archive:"
-            Get-ChildItem $target | ForEach-Object { Write-Host "  $($_.Name)" }
-            throw "no swiftc.exe in the unpacked archive"
-          }
+          if ($null -eq $swiftc) { throw "no swiftc.exe after install" }
           $swiftBin = Split-Path -Parent $swiftc.FullName
-          $swiftBin | Out-File -FilePath $env:GITHUB_PATH -Append
           "SWIFT_BIN=$swiftBin" | Out-File -FilePath $env:GITHUB_ENV -Append
           Write-Host "toolchain: $swiftBin"
 
