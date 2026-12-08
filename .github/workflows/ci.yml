@@ -16,14 +16,22 @@ jobs:
       - name: Show toolchain
         run: |
           sw_vers
-          swiftc --version
+          cargo --version
           node --version
 
-      - name: Compile the Swift helper
+      - name: Rust unit tests
+        working-directory: native-rs
+        run: |
+          # The shared half: protocol, tiers, scopes, tokens, the cursor
+          # rasterizer, the PNG codec, chord parsing. No screen needed, which is
+          # what makes it worth running in CI at all.
+          cargo test --locked
+
+      - name: Compile the Rust helper
         run: |
           # --no-install: CI must not touch /Applications, and there is no
           # interactive session to answer a TCC prompt.
-          ./scripts/build-native.sh --no-install
+          ./scripts/build-native.sh --no-install --universal
 
       - name: Verify the signed bundle
         run: |

@@ -250,22 +250,47 @@ reload, so the pointer does not blink out between turns.
 
 ## Requirements
 
-- macOS 14+ (uses `SCScreenshotManager`)
-- Xcode command line tools
+- macOS 14+ (uses ScreenCaptureKit's `SCScreenshotManager`)
+- A Rust toolchain: `curl https://sh.rustup.rs -sSf | sh` (or `brew install rust`)
 - Node 20+
+
+A Rust toolchain rather than Xcode on purpose: the same crate drives macOS and
+Windows, so a contributor on either platform builds the same code with the same
+command. There is no Swift in the build path any more.
 
 ## Platform status
 
 | Platform | State |
 | --- | --- |
-| macOS | Complete and verified: install, capture, accessibility, background input, overlay, tiers, scopes |
-| Windows | Implemented, **not verified** — has not compiled or run. See [native/Windows/STATUS.md](native/Windows/STATUS.md) |
+| macOS | Complete and verified end to end: install, capture, accessibility, background input, overlay, tiers, scopes |
+| Windows | Written and typechecked against the real Win32 API, but **not run**. See [native-rs/README.md](native-rs/README.md) for exactly what is proven |
 | Linux | **Out of scope, by decision.** X11 has no per-window input injection: only XTEST exists, and it necessarily moves the real pointer, which contradicts this project's core constraint. There is no version of Linux support that satisfies it |
 
-The native layer is split into `Contract/` (shared protocols), `Sources/` (macOS,
-gated by `#if os(macOS)`), and `Windows/` (gated by `#if os(Windows)`), so one
-repository builds on both. Adding a platform means implementing eight small
-protocols, not rewriting the action layer.
+The native layer is one Rust crate, `native-rs/`. Its platform-neutral half — the
+wire protocol, the 24 tool handlers, approval tiers, scopes, snapshot tokens, the
+coordinate model, and the cursor rasterizer — is shared verbatim. A platform only
+implements one trait, `Platform`, and gets everything above it for free.
+
+```text
+native-rs/src/
+  dispatch.rs      the 24 tool handlers, and the order of checks inside each
+  access.rs        none / app / machine tiers, persisted
+  scope.rs         one app, or one window, enforced natively
+  snapshots.rs     element tokens and their expiry
+  cursor.rs        five built-in glyphs, rasterized, plus a custom PNG
+  protocol.rs      newline-delimited JSON
+  platform.rs      the one trait every platform fills in
+  macos.rs         CoreGraphics + Accessibility
+  capture_macos.rs ScreenCaptureKit
+  overlay_macos.rs the pointer panel, the badge, the approval dialog
+  windows.rs       Win32: UI Automation, PostMessage, PrintWindow
+  overlay_windows.rs  the layered click-through window
+```
+
+Why Rust: both platforms expose C APIs for exactly the four primitives that matter
+(input injection, window enumeration, accessibility, capture), so one language
+covers both without a per-platform bridge. The previous Swift macOS helper and the
+Swift-plus-C++ Windows attempt were replaced, not supplemented.
 
 ## Known limits
 
@@ -274,7 +299,8 @@ protocols, not rewriting the action layer.
 - Electron and Catalyst trees can be wrong or empty; cross-check with a screenshot.
 - Mixed-scale multi-monitor setups resolve coordinates by the display holding most
   of the window.
-- Intel Macs: set `TARGET` to `x86_64` in `scripts/build-native.sh`.
+- Intel Macs: pass `--universal` to `scripts/build-native.sh` to build both slices,
+  or `cargo build --release --target x86_64-apple-darwin` for one.
 - Pre-1.0. The socket protocol is stable enough to build against but may change.
 
 ## Development
@@ -282,6 +308,8 @@ protocols, not rewriting the action layer.
 ```bash
 npm run build:native                  # build + install
 npm run build:native -- --no-install  # build only
+npm run build:native -- --universal   # both architectures
+npm test                              # everything, including the native layer
 npm run check                         # plugin loads, 24 tools register
 npm run check:tools                   # real execute path
 npm run smoke                         # native layer

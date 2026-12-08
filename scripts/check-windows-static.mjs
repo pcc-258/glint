@@ -1,24 +1,24 @@
 #!/usr/bin/env node
 /**
- * Static checks that do not need a Swift toolchain.
+ * Static checks that do not need a Windows machine.
  *
- * The Windows Swift sources cannot be typechecked without Swift on Windows, but a
- * large class of mistakes is language-independent and can be caught here: brace
- * balance, unterminated strings, stray tabs in string literals, and identifiers
- * that are used but never declared in this repository (which catches misspelled
- * helpers that a compiler would flag).
+ * Windows is Rust now, and the Rust sources are typechecked for real two ways: on
+ * macOS against the installed `x86_64-pc-windows-msvc` target during development, and
+ * on `windows-latest` in CI. What remains worth checking here, on any machine, is
+ * that the Windows half is actually present and wired — i.e. that it has not
+ * quietly been stubbed out or dropped from the module list, which is a kind of
+ * breakage a compiler would not catch.
  *
- * This is not a substitute for a compiler. It is what can honestly be checked
- * without one, and it runs in the normal `npm test` so the macOS work is not
- * blocked by it.
+ * This is not a substitute for a compiler. It runs in the normal `npm test` so the
+ * macOS work is not blocked by it.
  *
  *   node scripts/check-windows-static.mjs
  */
-import { readFileSync, readdirSync } from 'node:fs'
+import { readFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 
 const ROOT = new URL('..', import.meta.url).pathname
-const DIRS = ['native/Windows', 'native/Contract']
+const CRATE = join(ROOT, 'native-rs')
 
 let failures = 0
 function check(label, ok, detail) {
@@ -29,83 +29,93 @@ function check(label, ok, detail) {
   }
 }
 
-/** Strip comments and string literals so structural checks see only code. */
+function read(path) {
+  try {
+    return readFileSync(join(CRATE, path), 'utf8')
+  } catch {
+    return ''
+  }
+}
+
+/** Strip comments so a check about code does not fire on prose that mentions it. */
 function codeOnly(source) {
   return source
     .replace(/\/\*[\s\S]*?\*\//gu, '')
     .replace(/\/\/[^\n]*/gu, '')
-    .replace(/"(?:[^"\\]|\\.)*"/gu, '""')
 }
 
-const files = []
-for (const dir of DIRS) {
-  for (const entry of readdirSync(join(ROOT, dir))) {
-    if (entry.endsWith('.swift')) files.push(join(dir, entry))
-  }
-}
+const windowsSource = read('src/windows.rs')
+const windows = codeOnly(windowsSource)
+const overlay = read('src/overlay_windows.rs')
+const keys = read('src/windows_keys.rs')
+const platform = read('src/platform.rs')
+const lib = read('src/lib.rs')
 
-console.log(`checking ${files.length} Swift file(s)`)
+console.log('Windows platform (Rust)')
+check('windows.rs exists', windows.length > 0)
+check('overlay_windows.rs exists', overlay.length > 0)
+check('windows_keys.rs exists', keys.length > 0)
+check('windows module is compiled into the crate', /pub mod windows;/.test(lib))
+check('overlay module is compiled into the crate', /pub mod overlay_windows;/.test(lib))
+check('Platform is implemented', /impl crate::platform::Platform for WindowsPlatform/.test(windows))
 
-for (const file of files) {
-  const source = readFileSync(join(ROOT, file), 'utf8')
-  const code = codeOnly(source)
+// The defining constraint of the product: input must not go through SendInput.
+check(
+  'input does not use SendInput',
+  !/SendInput|send_input/.test(windows),
+  'SendInput types into whatever has focus, which is the behaviour this project exists to avoid',
+)
+check('input goes through PostMessage', /PostMessageW/.test(windows))
+check('capture prefers PrintWindow with full content', /PW_RENDERFULLCONTENT/.test(windows))
 
-  check(`${file}: braces balance`,
-    (code.match(/\{/gu) ?? []).length === (code.match(/\}/gu) ?? []).length,
-    `${(code.match(/\{/gu) ?? []).length} open, ${(code.match(/\}/gu) ?? []).length} close`)
-
-  check(`${file}: parens balance`,
-    (code.match(/\(/gu) ?? []).length === (code.match(/\)/gu) ?? []).length)
-
-  check(`${file}: brackets balance`,
-    (code.match(/\[/gu) ?? []).length === (code.match(/\]/gu) ?? []).length)
-
-  // An odd number of unescaped double quotes means an unterminated literal, which
-  // would swallow the rest of the file and produce a confusing compiler message.
-  const quotes = (source.match(/"/gu) ?? []).length
-  check(`${file}: string delimiters are paired`, quotes % 2 === 0, `${quotes} quotes`)
-
-  // A raw tab inside a string literal is usually an accidental paste.
-  check(`${file}: no tab characters`, !source.includes('\t'))
-
-  // Every #if must have an #endif, or the file silently changes behaviour.
-  check(`${file}: conditional blocks are closed`,
-    (code.match(/#if /gu) ?? []).length === (code.match(/#endif/gu) ?? []).length)
-
-  // Trailing whitespace is noise that shows up as spurious diffs.
-  check(`${file}: no trailing whitespace`, !/ [\n]/u.test(source))
-}
-
-// Cross-file: every type the Windows sources reference from this repository must be
-// declared somewhere in Contract/ or Windows/. System types are out of scope.
-const declared = new Set()
-const declaredPatterns = [
-  /(?:struct|class|enum|protocol|actor)\s+([A-Z][A-Za-z0-9_]*)/gu,
-  /(?:func|var|let)\s+([A-Za-z_][A-Za-z0-9_]*)/gu,
-  /typealias\s+([A-Z][A-Za-z0-9_]*)/gu,
+// Every trait method must be present, or the crate would not compile on Windows at
+// all — but a missing one here is the symptom of a half-finished port, so it is
+// worth naming.
+const required = [
+  'fn list_windows(',
+  'fn find_window(',
+  'fn capture_window(',
+  'fn accessibility(',
+  'fn perform_action(',
+  'fn set_value(',
+  'fn move_pointer(',
+  'fn click(',
+  'fn drag(',
+  'fn scroll(',
+  'fn press_key(',
+  'fn hold_key(',
+  'fn type_text(',
+  'fn identify(',
+  'fn running_apps(',
+  'fn launch(',
+  'fn activate(',
+  'fn raise_window(',
+  'fn accessibility_trusted(',
+  'fn ask_access(',
 ]
-for (const file of files) {
-  const code = codeOnly(readFileSync(join(ROOT, file), 'utf8'))
-  for (const pattern of declaredPatterns) {
-    let match
-    while ((match = pattern.exec(code)) !== null) declared.add(match[1])
-  }
+for (const method of required) {
+  check(`Windows implements ${method.replace(/\($|\(/g, '').replace(/fn /g, '')}`, windows.includes(method))
 }
 
-// Names the Windows sources call that are expected to come from WinSDK or from
-// this repository's own C bridge. Anything else is worth a human look, but a
-// mismatch here is not treated as a failure: imported module contents are invisible
-// without a real compiler.
-const bridgeSymbols = new Set([
-  'glint_uia_walk', 'glint_uia_free_result', 'glint_uia_perform',
-  'glint_uia_set_value', 'glint_uia_describe',
-])
-for (const symbol of bridgeSymbols) {
-  check(`bridge symbol ${symbol} is declared`,
-    files.some((file) => readFileSync(join(ROOT, file), 'utf8').includes(symbol)))
-}
+// The overlay must be click-through and non-activating, or it would steal the
+// user's clicks, which is the same promise macOS keeps with panel flags.
+check('overlay sets WS_EX_TRANSPARENT', /WS_EX_TRANSPARENT/i.test(overlay) || /TRANSPARENT/i.test(overlay))
+check('overlay sets WS_EX_NOACTIVATE', /WS_EX_NOACTIVATE/i.test(overlay) || /NOACTIVATE/i.test(overlay))
 
-console.log(failures === 0
-  ? '\nStatic checks passed. (This is not typechecking; see native/Windows/STATUS.md.)'
-  : `\n${failures} static check(s) failed.`)
+// The shared vocabulary must not have drifted: both platforms read the same chord
+// parser, so a Windows-only spelling would be a protocol difference.
+check('windows_keys uses the shared chord parser', /crate::keys::/.test(keys) || /crate::keys::Chord/.test(keys))
+check('platform trait still declares input_delivery_name', platform.includes('fn input_delivery_name'))
+
+// The crate must still declare a Windows dependency block, or the target would
+// fail to build for a reason unrelated to the code.
+const cargo = read('Cargo.toml')
+check('Cargo.toml has a Windows target dependency on the win32 crate', /windows = \{/.test(cargo))
+check('native-rs/target is git-ignored', existsSync(join(ROOT, '.gitignore')) && readFileSync(join(ROOT, '.gitignore'), 'utf8').includes('native-rs/target/'))
+
+if (failures === 0) {
+  console.log('\nStatic checks passed. (Typechecking happens on windows-latest; see .github/workflows/windows.yml.)')
+} else {
+  console.log(`\n${failures} check(s) failed.`)
+}
 process.exit(failures === 0 ? 0 : 1)

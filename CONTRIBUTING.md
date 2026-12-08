@@ -9,7 +9,7 @@ changes that touch input delivery or permissions is deliberately high.
 git clone https://github.com/pcc-258/glint.git
 cd glint
 
-npm run build:native     # compiles Swift, signs, installs to /Applications/Glint.app
+npm run build:native     # compiles Rust, signs, installs to /Applications/Glint.app
 npm run install-profile  # optional: mount into a local DSH profile
 npm run permissions      # open the two System Settings panes
 
@@ -21,8 +21,14 @@ npm run smoke            # native layer: windows, capture, snapshot, cursor
 Requirements:
 
 - macOS 14 or newer (ScreenCaptureKit's `SCScreenshotManager`)
-- Xcode command line tools (`xcode-select --install`)
+- A Rust toolchain (`rustup` or `brew install rust`)
 - Node 20 or newer
+
+```bash
+cd native-rs
+cargo test                                    # the shared half, no screen needed
+cargo check --target x86_64-pc-windows-msvc   # the Windows half, typechecked
+```
 
 ## What to check before opening a PR
 
@@ -56,7 +62,9 @@ request. If a feature can be two arguments on an existing tool, do that.
 
 ## Code style
 
-- Native Swift: `swiftc` with whole-module optimization; no external dependencies.
+- Native Rust: edition 2021. Release builds use LTO and a single codegen unit.
+  Platform code goes behind `#[cfg(target_os = ...)]` in its own module; the
+  shared half must never grow a platform conditional.
 - JS: ES modules, no build step, no runtime dependencies.
 - Comments explain *why*. The *what* should be obvious from the code; if it is
   not, rename things instead of commenting.
@@ -65,9 +73,13 @@ request. If a feature can be two arguments on an existing tool, do that.
 
 ## Adding a cursor theme
 
-1. Add a case to `CursorTheme.Kind` in `native/Sources/CursorTheme.swift`.
-2. Add its geometry to `CursorTheme.builtIns` — including the hotspot, which is
-   the point that actually receives the click.
+1. Add a case to `CursorKind` in `native-rs/src/cursor.rs`.
+2. Add its size and hotspot to `CursorTheme::builtin` — the hotspot is the point
+   that actually receives the click, so a wrong one shifts every click.
+3. Draw it in `rasterize`. The glyph is rasterized in-process on purpose: the same
+   five looks have to exist on both platforms, and drawing them with a platform
+   vector API would make that impossible.
+4. Add a case to the `every_builtin_theme_draws_something` test.
 3. Draw it in `makeCursorGlyph`.
 4. Add the name to the `enum` in `lib/cursor-schemas.js`.
 

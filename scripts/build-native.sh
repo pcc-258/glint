@@ -1,11 +1,11 @@
 #!/bin/bash
-# Build the Glint native helper from source.
+# Build the Glint native helper from Rust source.
 #
 # Used by contributors and by CI. End users normally use `npm run setup`, which
-# downloads a prebuilt, pre-signed bundle from GitHub Releases and only falls
-# back to this script when no matching artifact exists.
+# downloads a prebuilt, pre-signed bundle from GitHub Releases and only falls back
+# to this script when no matching artifact exists.
 #
-# Two decisions in here keep users out of the loop:
+# Three decisions in here keep users out of the loop:
 #
 # 1. **Stable install path.** macOS keys Accessibility and Screen Recording grants
 #    to an app's identity *and* location, so the bundle is installed once to
@@ -17,13 +17,18 @@
 #    `identifier` requirement pins them to the bundle id, so rebuilds preserve
 #    them — with no certificate to create, trust, or unlock, and no password.
 #
+# 3. **One binary, both architectures.** cargo cross-compiles the two slices and
+#    `lipo` joins them, so a downloaded artifact runs on either kind of Mac.
+#
 #   ./scripts/build-native.sh               build + install to /Applications
 #   ./scripts/build-native.sh --no-install  build only (into native/bin)
 #   ./scripts/build-native.sh --no-sign     build only, skip signing (CI artifacts
 #                                           are signed at packaging time instead)
+#   ./scripts/build-native.sh --universal   build a fat binary (CI release job)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CRATE="$ROOT/native-rs"
 NATIVE="$ROOT/native"
 BUILD="$NATIVE/.build"
 APP_NAME="Glint"
@@ -32,37 +37,45 @@ EXECUTABLE="Glint"
 INSTALL_DIR="${DSH_CU_INSTALL_DIR:-/Applications}"
 DO_INSTALL=1
 DO_SIGN=1
+UNIVERSAL=0
 for arg in "$@"; do
   case "$arg" in
     --no-install) DO_INSTALL=0 ;;
     --no-sign) DO_SIGN=0 ;;
+    --universal) UNIVERSAL=1 ;;
     *) echo "unknown argument: $arg" >&2; exit 2 ;;
   esac
 done
 
 mkdir -p "$BUILD"
-
-# Compiler output goes here; the caller may reuse it.
 STAGE="${DSH_CU_STAGE:-$BUILD/$APP_NAME.app}"
 
 if [ "${DSH_CU_SKIP_COMPILE:-0}" != "1" ]; then
-  ARCH="$(uname -m)"
-  if [ "$ARCH" = "x86_64" ]; then TARGET="x86_64-apple-macosx14.0"; else TARGET="arm64-apple-macosx14.0"; fi
-
-  echo "==> compiling ($TARGET)"
-  swiftc \
-    -O -whole-module-optimization \
-    -target "$TARGET" \
-    -framework Cocoa -framework CoreGraphics -framework ApplicationServices \
-    -framework ScreenCaptureKit -framework QuartzCore -framework ImageIO -framework UniformTypeIdentifiers \
-    -o "$BUILD/$EXECUTABLE" \
-    $(ls "$NATIVE"/Sources/*.swift "$NATIVE"/Contract/*.swift)
+  export PATH="$HOME/.cargo/bin:$PATH"
+  # Cargo must not pick up a workspace, and the profile is release because this
+  # binary is what a user installs: LTO and a single codegen unit are configured
+  # in Cargo.toml's release profile.
+  echo "==> compiling (cargo, release)"
+  if [ "$UNIVERSAL" = "1" ]; then
+    rustup target add aarch64-apple-darwin x86_64-apple-darwin >/dev/null 2>&1 || true
+    ( cd "$CRATE" && cargo build --release --target aarch64-apple-darwin )
+    ( cd "$CRATE" && cargo build --release --target x86_64-apple-darwin )
+    echo "==> joining architecture slices (lipo)"
+    lipo -create \
+      "$CRATE/target/aarch64-apple-darwin/release/glint-native" \
+      "$CRATE/target/x86_64-apple-darwin/release/glint-native" \
+      -output "$BUILD/$EXECUTABLE"
+  else
+    ( cd "$CRATE" && cargo build --release )
+    cp "$CRATE/target/release/glint-native" "$BUILD/$EXECUTABLE"
+  fi
 
   echo "==> staging $APP_NAME.app"
   rm -rf "$STAGE"
   mkdir -p "$STAGE/Contents/MacOS" "$STAGE/Contents/Resources"
   cp "$BUILD/$EXECUTABLE" "$STAGE/Contents/MacOS/$EXECUTABLE"
   cp "$NATIVE/Info.plist" "$STAGE/Contents/Info.plist"
+  chmod +x "$STAGE/Contents/MacOS/$EXECUTABLE"
 else
   echo "==> reusing staged bundle at $STAGE"
 fi

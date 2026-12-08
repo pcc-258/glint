@@ -1,0 +1,60 @@
+[package]
+name = "glint-native"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "Glint native helper: background computer use for AI agents"
+license = "MIT"
+
+[dependencies]
+# JSON over a unix socket, matching the protocol the DSH plugin already speaks.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Accessibility tree, window list, and CGEvent posting all live in the
+# ApplicationServices/CoreGraphics C API. These crates are the maintained
+# bindings for exactly those symbols; no Objective-C runtime work is needed for
+# this half because the AX API is plain C.
+core-foundation = "0.10"
+core-foundation-sys = "0.8"
+core-graphics = { version = "0.24", features = ["highsierra"] }
+core-graphics-types = "0.2"
+# CGEvent is a foreign type; this trait is what exposes its raw pointer so a
+# missing Core Graphics setter can be called directly.
+foreign-types = "0.5"
+# The overlay and the approval dialogs are AppKit, which is Objective-C. These
+# crates are the maintained, checked bindings for it: no hand-written selector
+# strings and no unsafe message sends.
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-app-kit = "0.3"
+# ScreenCaptureKit is the supported window-capture API; the per-window form of
+# CGWindowListCreateImage is gone on current systems.
+objc2-screen-capture-kit = { version = "0.3", features = ["SCStream", "SCShareableContent", "block2", "objc2-core-graphics", "objc2-core-foundation", "objc2-core-media"] }
+objc2-core-graphics = "0.3"
+block2 = "0.6"
+objc2-core-foundation = "0.3"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+# The official Microsoft bindings: UI Automation, GDI, and the window messages
+# that carry background input. No hand-written C bridge is needed, which is what
+# made the Windows half cheap to write in Rust.
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[features]
+default = []
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

@@ -23,22 +23,24 @@ jobs:
         # glint-helper-macos-<arm64|x64>.zip
         include:
           - cpu: arm64
-            target: arm64-apple-macosx14.0
+            target: aarch64-apple-darwin
           - cpu: x64
-            target: x86_64-apple-macosx14.0
+            target: x86_64-apple-darwin
 
     steps:
       - uses: actions/checkout@v4
 
+      - name: Show the toolchain
+        run: cargo --version
+
       - name: Compile for ${{ matrix.cpu }}
+        working-directory: native-rs
         run: |
-          swiftc \
-            -O -whole-module-optimization \
-            -target "${{ matrix.target }}" \
-            -framework Cocoa -framework CoreGraphics -framework ApplicationServices \
-            -framework ScreenCaptureKit -framework QuartzCore -framework ImageIO \
-            -framework UniformTypeIdentifiers \
-            -o "Glint" native/Sources/*.swift
+          # One crate, cross-compiled per slice: no per-platform source split, and
+          # the release profile's LTO is configured in Cargo.toml.
+          rustup target add ${{ matrix.target }}
+          cargo build --release --locked --target ${{ matrix.target }}
+          cp "target/${{ matrix.target }}/release/glint-native" "$GITHUB_WORKSPACE/Glint"
 
       - name: Assemble the bundle
         run: |

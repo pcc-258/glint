@@ -1,3 +1,5 @@
+# The native helper
+
 # Native helper protocol
 
 `Glint.app` is a self-contained macOS process. It draws the pointer, holds the

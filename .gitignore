@@ -1,6 +1,7 @@
 # Build output
 native/.build/
 native/bin/
+native-rs/target/
 
 # macOS
 .DS_Store

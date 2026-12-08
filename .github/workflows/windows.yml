@@ -1,157 +1,67 @@
-name: Windows compile
+name: Windows build
 
-# Windows is not a supported target yet, but the platform implementation must keep
-# compiling: this job is the only feedback loop available for a machine nobody on
-# the project owns.
+# Windows support is real Rust code now, and `windows-latest` ships rustup, so this
+# job compiles the actual target rather than approximating a typecheck.
 #
-# It deliberately does NOT verify behaviour. Driving real windows needs an
-# interactive Windows session, which is still outstanding.
-#
-# The Swift toolchain is unpacked from the official *artifact* rather than run through
-# an installer. Three approaches failed before this one:
-#   1. compnerd/gha-setup-swift with a pinned tag  -> release asset 404
-#   2. the same action with swift-version/swift-build -> 404
-#   3. the official .exe with /quiet -> installed nothing to C:\Library\Developer
-# The artifact is a plain archive, so unpacking it and putting swiftc on PATH is a
-# path with no installer behaviour to depend on.
+# History worth keeping: the previous implementation was Swift, and installing the
+# Swift toolchain on this runner failed in more than ten distinct ways (see the
+# commit log). That is a large part of why both platforms moved to Rust — one
+# toolchain, already present, for both.
 
 on:
   push:
     paths:
-      - 'native/Windows/**'
-      - 'native/Contract/**'
+      - 'native-rs/**'
       - '.github/workflows/windows.yml'
   pull_request:
     paths:
-      - 'native/Windows/**'
-      - 'native/Contract/**'
+      - 'native-rs/**'
   workflow_dispatch:
 
 jobs:
-  compile:
-    name: Compile Windows platform
+  build:
+    name: Compile the Windows helper
     runs-on: windows-latest
-    # Non-blocking on purpose. The Windows implementation is not verified, and the
-    # toolchain install on this runner is unresolved: seven approaches failed (see
-    # native/Windows/STATUS.md). A red check on every push would train people to
-    # ignore CI, which is worse than an advisory job that turns green the moment the
-    # toolchain lands.
     steps:
       - uses: actions/checkout@v4
 
-      - name: Activate the MSVC environment
-        shell: pwsh
-        run: |
-          # swiftc.exe links against the MSVC runtime and needs INCLUDE/LIB/PATH from
-          # Visual Studio. Without this it fails to start and prints nothing, which is
-          # exactly what earlier runs showed. vswhere ships on the runner image.
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          if (-not (Test-Path $vswhere)) { Write-Host "::warning::vswhere not found"; exit 0 }
-          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-          if (-not $vs) { Write-Host "::warning::no MSVC toolset found"; exit 0 }
-          $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
-          Write-Host "using $vcvars"
-          # vcvars is a batch file, so its environment is captured by running cmd and
-          # emitting the resulting vars.
-          cmd /c "`"$vcvars`" && set" | ForEach-Object {
-            if ($_ -match '^([^=]+)=([^=]+)$') {
-              "$($matches[1])=$($matches[2])" | Out-File -FilePath $env:GITHUB_ENV -Append
-            }
-          }
-          Write-Host "MSVC environment exported"
-
-      - name: Compile the UI Automation bridge
-        shell: pwsh
-        run: |
-          # Everything is wrapped so a failure reports a reason instead of the throw
-          # site. pwsh's native-command handling has hidden every cause so far.
-          try {
-          # The bridge does not need Swift: it only needs the Windows SDK, which the
-          # runner image already has. So this step runs even when the Swift toolchain
-          # is unavailable, and it is the one part of Windows that CI can verify today.
-          # (It is C++ because UI Automation is COM and Swift has no bound interfaces.)
-          # cl.exe is resolved through the MSVC environment; when that export did not
-          # survive into this step, vswhere finds it directly.
-          $cl = (Get-Command cl.exe -ErrorAction SilentlyContinue).Source
-          if (-not $cl) {
-            $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-            $vs = & $vswhere -latest -products * -property installationPath
-            $cl = Get-ChildItem "$vs\VC\Tools\MSVC" -Recurse -Filter 'cl.exe' -ErrorAction SilentlyContinue |
-              Where-Object { $_.FullName -match 'Hostx64\\x64' } |
-              Select-Object -First 1 -ExpandProperty FullName
-          }
-          if (-not $cl) { throw "cl.exe not found" }
-          Write-Host "compiler: $cl"
-          # Capture both streams: cl writes diagnostics to stdout but pwsh only shows
-          # the throw site otherwise.
-          $ErrorActionPreference = 'Continue'
-          $out = & $cl /nologo /std:c++17 /EHsc /W3 /c `
-            /I native/Windows `
-            /Fo:"$env:RUNNER_TEMP/uia_bridge.obj" `
-            native/Windows/uia_bridge.cpp 2>&1
-          $code = $LASTEXITCODE
-          $out | ForEach-Object { Write-Host "  $_" }
-          if ($code -ne 0) { throw "bridge compile failed with exit code $code" }
-          Write-Host "bridge compiled"
-          } catch {
-            Write-Host "::error::bridge step failed: $($_.Exception.Message)"
-            if ($out) { $out | ForEach-Object { Write-Host "OUT: $_" } }
-            throw
-          }
-
-      - name: Static checks on the Swift sources
-        shell: pwsh
-        run: |
-          # Language-independent checks that need no toolchain: brace and delimiter
-          # balance, unterminated strings, stray tabs, unclosed #if blocks, and
-          # presence of every bridge symbol. Not a substitute for a compiler, but
-          # it is what can be verified here.
-          node scripts/check-windows-static.mjs
-          if ($LASTEXITCODE -ne 0) { throw "static checks failed" }
-
-      - name: Swift toolchain
-        id: toolchain
-        shell: pwsh
-        run: |
-          # Deliberately not installed here: every approach tried either 404'd, hung
-          # on a desktop-less bootstrapper, or installed nothing (see
-          # native/Windows/STATUS.md). Installing it on each push would cost more than
-          # the check is worth, so the Swift typecheck is opt-in via SWIFT_BIN.
-          if ($env:SWIFT_BIN) {
-            Write-Host "using toolchain at $env:SWIFT_BIN"
-            "HAVE_TOOLCHAIN=1" | Out-File -FilePath $env:GITHUB_ENV -Append
-          } else {
-            Write-Host "::warning::Swift typecheck did not run: no SWIFT_BIN on this runner. The C++ bridge above is still verified."
-          }
-
       - name: Show the toolchain
-        if: env.HAVE_TOOLCHAIN == '1'
         shell: pwsh
         run: |
-          # Capture stdout and stderr together: swiftc's startup failure prints to
-          # stderr only, and pwsh otherwise shows the throw site instead of the cause.
-          # Resolve the compiler by its full path: GITHUB_PATH only affects later
-          # steps, so `swiftc` on PATH is not reliable here.
-          $compiler = Join-Path $env:SWIFT_BIN 'swiftc.exe'
-          Write-Host "compiler: $compiler"
-          if (-not (Test-Path $compiler)) { throw "swiftc.exe missing at $compiler" }
-          $output = & $compiler --version 2>&1
-          $code = $LASTEXITCODE
-          $output | ForEach-Object { Write-Host "  $_" }
-          if ($code -ne 0) { throw "swiftc failed with exit code $code" }
+          rustup show active-toolchain
+          cargo --version
 
-      - name: Typecheck the contract and the Windows implementation
-        if: env.HAVE_TOOLCHAIN == '1'
+      - name: Typecheck
         shell: pwsh
+        working-directory: native-rs
         run: |
-          $compiler = Join-Path $env:SWIFT_BIN 'swiftc.exe'
-          & $compiler -typecheck `
-            native/Contract/PlatformContract.swift `
-            native/Contract/PlatformError.swift `
-            native/Windows/WindowsPlatform.swift `
-            native/Windows/UIAutomation.swift `
-            native/Windows/Capture.swift `
-            native/Windows/Overlay.swift `
-            native/Windows/PNGEncoding.swift
-          if ($LASTEXITCODE -ne 0) { throw "typecheck failed" }
+          # --all-targets so the tests compile too; a test-only compile error is
+          # still a broken build.
+          cargo check --all-targets 2>&1
+          if ($LASTEXITCODE -ne 0) { throw "cargo check failed" }
 
+      - name: Unit tests
+        shell: pwsh
+        working-directory: native-rs
+        run: |
+          # These are the platform-neutral tests plus windows_keys': chord parsing,
+          # scope rules, token expiry, the cursor rasterizer, and the PNG codec. They
+          # prove the shared half on a machine that also proves the Windows half
+          # compiles.
+          cargo test 2>&1
+          if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }
+
+      - name: Build a release binary
+        shell: pwsh
+        working-directory: native-rs
+        run: |
+          cargo build --release 2>&1
+          if ($LASTEXITCODE -ne 0) { throw "release build failed" }
+          Get-ChildItem target/release/glint-native.exe | Format-List Name,Length
+
+      - name: Upload the binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: glint-helper-windows-x64
+          path: native-rs/target/release/glint-native.exe
+          if-no-files-found: error

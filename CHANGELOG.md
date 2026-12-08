@@ -1,5 +1,41 @@
 # Changes
 
+## 0.4.0
+
+The native helper was rewritten in Rust, and now covers both platforms.
+
+### Changed
+
+- **The helper is Rust, not Swift.** One crate, `native-rs/`, with the tool
+  dispatch, approval tiers, scopes, snapshot tokens, cursor rasterizer and protocol
+  shared verbatim between macOS and Windows. A platform implements one trait.
+- **Window capture uses ScreenCaptureKit.** The per-window form of
+  `CGWindowListCreateImage` is gone on current systems; `SCScreenshotManager` is
+  what the Swift helper used too.
+- **The window list is addressed by the authoritative AX window id**
+  (`_AXUIElementGetWindow`) rather than by matching frame geometry, with geometry
+  kept only as a fallback.
+- **Electron and Catalyst trees are requested explicitly.** The two opt-in
+  accessibility flags are set before every walk, so those apps stop reporting an
+  empty tree.
+
+### Added
+
+- **Windows support in Rust.** UI Automation for the tree, `PostMessage` for input
+  (never `SendInput`), `PrintWindow` with `PW_RENDERFULLCONTENT` for capture, and a
+  layered click-through window for the pointer. Typechecked against the real Win32
+  API and built in CI; not yet run on real hardware.
+
+### Removed
+
+- `native/Sources/` (Swift macOS helper) and `native/Windows/` (the Swift-plus-C++
+  attempt that never compiled). Both are in the history if they are ever wanted.
+
+### Migrating
+
+TCC grants survive the rewrite: the bundle id, install path and signing requirement
+are unchanged, so there is nothing to re-authorize. Replace the app and relaunch.
+
 ## 0.3.0
 
 First public release.

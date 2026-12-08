@@ -2,10 +2,10 @@
 /**
  * Install Glint's native helper, preferring a prebuilt release artifact.
  *
- * Why prefer a download: the helper is a Swift binary that needs Xcode command
- * line tools to compile. Most users do not have them, and should not have to
- * install a compiler to use a plugin. So the release carries signed, ready-to-run
- * bundles, and this script only compiles when no artifact matches.
+ * Why prefer a download: the helper is a Rust binary that needs a toolchain to
+ * compile. Most users do not have one, and should not have to install a compiler
+ * to use a plugin. So the release carries signed, ready-to-run bundles, and this
+ * script only compiles when no artifact matches.
  *
  * Order of preference:
  *   1. An already-installed bundle with the right signature — nothing to do.
@@ -124,15 +124,16 @@ async function downloadArtifact() {
   return staged
 }
 
-/** Compile from source. Requires the Xcode command line tools. */
+/** Compile from source. Requires a Rust toolchain. */
 function buildFromSource() {
   log('==> building from source')
-  const hasSwift = spawnSync('which', ['swiftc'], { encoding: 'utf8' })
-  if (hasSwift.status !== 0) {
+  const cargo = spawnSync('cargo', ['--version'], { encoding: 'utf8', env: { ...process.env, PATH: `${process.env.HOME}/.cargo/bin:${process.env.PATH}` } })
+  if (cargo.status !== 0) {
     fail([
-      'No prebuilt helper is available for this Mac, and Swift is not installed.',
-      'Install the Xcode command line tools, then retry:',
-      '  xcode-select --install',
+      'No prebuilt helper is available for this Mac, and Rust is not installed.',
+      'Install the Rust toolchain, then retry:',
+      '  curl https://sh.rustup.rs -sSf | sh',
+      '  # or: brew install rust',
     ].join('\n'))
   }
   // --no-install: the build script only stages; installBundle() below performs
@@ -140,7 +141,9 @@ function buildFromSource() {
   // bundle twice and, worse, let the two locations drift apart.
   const build = spawnSync('bash', [join(ROOT, 'scripts', 'build-native.sh'), '--no-install'], {
     stdio: 'inherit',
-    env: { ...process.env },
+    // cargo lives in ~/.cargo/bin, which is not on PATH for a LaunchServices child
+    // or a GUI terminal that has not sourced a shell profile.
+    env: { ...process.env, PATH: `${process.env.HOME}/.cargo/bin:${process.env.PATH}` },
   })
   if (build.status !== 0) fail('the source build failed')
   const staged = join(ROOT, 'native', 'bin', `${APP_NAME}.app`)

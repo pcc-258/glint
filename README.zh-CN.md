@@ -143,12 +143,12 @@ glint_cursor_theme open_picker=true   # 弹文件选择器
             │ unix socket, JSON lines, 0600
 ┌───────────▼──────────────────┐
 │ /Applications/Glint.app      │
-│  main.swift       请求分发     │
-│  VirtualCursor    光标覆盖层   │
-│  ActivityBadge    左上角标记   │
-│  Approval         授权弹窗     │
-│  Scope            范围硬边界   │
-│  AX  ·  Capture  ·  Input      │
+│  dispatch.rs      请求分发     │
+│  cursor.rs        光标覆盖层   │
+│  overlay          左上角标记   │
+│  access.rs        三级授权     │
+│  scope.rs         范围硬边界   │
+│  macos / windows  平台实现     │
 └──────────────────────────────┘
 ```
 
