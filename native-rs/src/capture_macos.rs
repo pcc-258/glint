@@ -18,7 +18,7 @@ use crate::protocol::Error;
 use crate::macos;
 
 use objc2::rc::Retained;
-use objc2::{AllocAnyThread, ClassType};
+use objc2::AllocAnyThread;
 
 
 use objc2_core_graphics::CGImage;
@@ -47,7 +47,7 @@ fn shareable_content() -> Result<Retained<SCShareableContent>, Error> {
             false,
             &block2::RcBlock::new(move |content: *mut SCShareableContent, error: *mut NSError| {
                 if !error.is_null() {
-                    let message = unsafe { (*error).localizedDescription().to_string() };
+                    let message = (*error).localizedDescription().to_string();
                     let _ = sender.send(Err(message));
                 } else if content.is_null() {
                     let _ = sender.send(Err("no shareable content".to_string()));
@@ -55,7 +55,7 @@ fn shareable_content() -> Result<Retained<SCShareableContent>, Error> {
                     // The handler is called with a +0 reference, so it is retained
                     // before the block returns, which is what keeps the content
                     // alive for the recv side.
-                    let retained = unsafe { Retained::retain(content) }.expect("content");
+                    let retained = Retained::retain(content).expect("content");
                     let _ = sender.send(Ok(retained));
                 }
             }),
@@ -141,14 +141,14 @@ pub fn capture_window(window_id: i64, max_dimension: Option<u32>) -> Result<Capt
             &configuration,
             Some(&block2::RcBlock::new(move |image: *mut CGImage, error: *mut NSError| {
                 if !error.is_null() {
-                    let message = unsafe { (*error).localizedDescription().to_string() };
+                    let message = (*error).localizedDescription().to_string();
                     let _ = sender.send(Err(message));
                 } else if image.is_null() {
                     let _ = sender.send(Err("no image".to_string()));
                 } else {
                     // CGImage is a Core Foundation object, so it is retained with
                     // CFRetain rather than the Objective-C retain.
-                    let retained = unsafe { CFRetained::retain(std::ptr::NonNull::new_unchecked(image)) };
+                    let retained = CFRetained::retain(std::ptr::NonNull::new_unchecked(image));
                     let _ = sender.send(Ok(retained));
                 }
             })),
@@ -203,7 +203,7 @@ pub fn capture_display(display_id: u32, max_dimension: Option<u32>) -> Result<Ca
             &objc2_foundation::NSArray::new(),
         );
         let configuration = SCStreamConfiguration::new();
-        let scale = unsafe { filter.pointPixelScale() } as f64;
+        let scale = filter.pointPixelScale() as f64;
         let frame = display.frame();
         let mut width = (frame.size.width * scale).round() as u32;
         let mut height = (frame.size.height * scale).round() as u32;
@@ -227,14 +227,14 @@ pub fn capture_display(display_id: u32, max_dimension: Option<u32>) -> Result<Ca
             &configuration,
             Some(&block2::RcBlock::new(move |image: *mut CGImage, error: *mut NSError| {
                 if !error.is_null() {
-                    let message = unsafe { (*error).localizedDescription().to_string() };
+                    let message = (*error).localizedDescription().to_string();
                     let _ = sender.send(Err(message));
                 } else if image.is_null() {
                     let _ = sender.send(Err("no image".to_string()));
                 } else {
                     // CGImage is a Core Foundation object, so it is retained with
                     // CFRetain rather than the Objective-C retain.
-                    let retained = unsafe { CFRetained::retain(std::ptr::NonNull::new_unchecked(image)) };
+                    let retained = CFRetained::retain(std::ptr::NonNull::new_unchecked(image));
                     let _ = sender.send(Ok(retained));
                 }
             })),

@@ -102,6 +102,9 @@ chmod +x "$NATIVE/bin/$APP_NAME.app/Contents/MacOS/$EXECUTABLE"
 if [ "$DO_INSTALL" = "1" ]; then
   TARGET_APP="$INSTALL_DIR/$APP_NAME.app"
   echo "==> installing to $TARGET_APP"
+  # The install directory may not exist yet (a fresh machine, or a test install
+  # under /tmp pointed at by DSH_CU_INSTALL_DIR).
+  mkdir -p "$INSTALL_DIR"
   # Quit the running instance before replacing the bundle it runs from.
   pkill -x "$EXECUTABLE" 2>/dev/null || true
   sleep 0.3

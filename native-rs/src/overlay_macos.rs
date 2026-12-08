@@ -25,7 +25,6 @@ use crate::platform::{AccessChoice, AppIdentity, MouseButton};
 use objc2::rc::Retained;
 use objc2::MainThreadMarker;
 use objc2::AllocAnyThread;
-use objc2::runtime::AnyClass;
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSApplication,
     NSApplicationActivationPolicy, NSBackingStoreType, NSColor, NSImage, NSImageView,
@@ -69,6 +68,12 @@ pub struct MacOverlay {
     ready: AtomicBool,
 }
 
+impl Default for MacOverlay {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MacOverlay {
     pub fn new() -> Self {
         MacOverlay {
@@ -99,28 +104,6 @@ impl MacOverlay {
             let Some(mtm) = MainThreadMarker::new() else { return };
             paint_cursor(mtm, &state);
         });
-    }
-
-    /// Run a closure on the main thread, blocking until it has finished.
-    ///
-    /// A blocking handoff is correct here: the request that triggered it is already
-    /// waiting on the answer, and returning early would let the caller report a
-    /// position the panel has not moved to yet.
-    fn on_main(&self, body: impl FnOnce(MainThreadMarker) + Send + 'static) {
-        if let Some(mtm) = MainThreadMarker::new() {
-            body(mtm);
-            return;
-        }
-        let (sender, receiver) = std::sync::mpsc::channel::<()>();
-        dispatch_main(move || {
-            if let Some(mtm) = MainThreadMarker::new() {
-                body(mtm);
-            }
-            let _ = sender.send(());
-        });
-        // A dialog can legitimately take a long time; the receive only fails if
-        // AppKit has gone away, which means the process is shutting down anyway.
-        let _ = receiver.recv();
     }
 
     /// Ask the human whether the agent may drive this application.
@@ -331,7 +314,7 @@ impl crate::platform::Overlay for MacOverlay {
 }
 
 /// Allocate and initialise a borderless floating panel on the main thread.
-fn NSPanel_alloc_init(mtm: MainThreadMarker) -> Retained<NSPanel> {
+fn make_panel(mtm: MainThreadMarker) -> Retained<NSPanel> {
     use objc2::msg_send;
     use objc2::runtime::AnyObject;
     use objc2::ClassType;
@@ -341,9 +324,9 @@ fn NSPanel_alloc_init(mtm: MainThreadMarker) -> Retained<NSPanel> {
     unsafe {
         let allocated: *mut AnyObject = msg_send![NSPanel::class(), alloc];
         let panel: *mut NSPanel = msg_send![allocated,
-            initWithContentRect: NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(64.0, 64.0))
-            styleMask: style
-            backing: NSBackingStoreType::Buffered
+            initWithContentRect: NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(64.0, 64.0)),
+            styleMask: style,
+            backing: NSBackingStoreType::Buffered,
             defer: false];
         let _ = mtm;
         Retained::from_raw(panel).expect("panel")
@@ -362,7 +345,7 @@ fn paint_cursor(mtm: MainThreadMarker, state: &Mutex<OverlayState>) {
         let panel = match objects.cursor.as_ref() {
             Some(panel) => panel.clone(),
             None => {
-                let panel = NSPanel_alloc_init(mtm);
+                let panel = make_panel(mtm);
                 // Above ordinary windows, on every Space, and never a key window:
                 // visible without becoming a participant in the user's window
                 // management.
@@ -425,7 +408,7 @@ fn ask_access_without_ui(identity: &AppIdentity) -> AccessChoice {
 
 /// Draw one glyph into the pointer panel's content view.
 fn paint_glyph(mtm: MainThreadMarker, panel: &NSPanel, glyph: &Glyph, theme: &CursorTheme) {
-    let Ok(png) = crate::macos::encode_rgba_png(glyph.width, glyph.height, &glyph.pixels) else {
+    let Some(png) = crate::macos::encode_rgba_png(glyph.width, glyph.height, &glyph.pixels) else {
         return;
     };
     let data = NSData::with_bytes(&png);
@@ -491,7 +474,7 @@ fn dispatch_main(body: impl FnOnce() + Send + 'static) {
         dispatch_async_f(
             std::ptr::addr_of!(_dispatch_main_q) as *mut c_void,
             Box::into_raw(boxed) as *mut c_void,
-            trampoline as usize,
+            trampoline as *const () as usize,
         );
     }
 }

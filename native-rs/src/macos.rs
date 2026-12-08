@@ -19,9 +19,7 @@ use crate::platform::{AccessChoice, AppIdentity, AppInfo, Capture, Element, Mous
 use crate::protocol::Error;
 
 use core_foundation::base::TCFType;
-use core_foundation::dictionary::CFDictionary;
 
-use core_foundation::string::CFString;
 use core_graphics::event::{CGEvent, CGEventFlags, CGEventType, CGMouseButton};
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use core_graphics::geometry::CGPoint;
@@ -42,7 +40,7 @@ type CFArrayRef = *mut c_void;
 type CFAllocatorRef = *mut c_void;
 type CFDictionaryRef = *mut c_void;
 type AXError = i32;
-type CGWindowID = u32;
+
 
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 const AX_ERROR_SUCCESS: AXError = 0;
@@ -96,10 +94,10 @@ extern "C" {
 extern "C" {
     fn CGMainDisplayID() -> u32;
     fn CGDisplayPixelsWide(display: u32) -> usize;
-    fn CGDisplayPixelsHigh(display: u32) -> usize;
+    
 
-    fn CGImageGetWidth(image: *mut c_void) -> u32;
-    fn CGImageGetHeight(image: *mut c_void) -> u32;
+    fn CGImageGetWidth(image: *mut c_void) -> i32;
+    fn CGImageGetHeight(image: *mut c_void) -> i32;
     fn CGGetActiveDisplayList(max: u32, displays: *mut u32, count: *mut u32) -> i32;
     fn CGDisplayBounds(display: u32) -> CGRectNull;
 }
@@ -108,7 +106,7 @@ extern "C" {
 extern "C" {
     fn CGRequestScreenCaptureAccess() -> bool;
     fn CGSessionCopyCurrentDictionary() -> core_foundation::dictionary::CFDictionaryRef;
-    fn CGDisplayCreateImage(display: u32) -> *mut c_void;
+    
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -186,7 +184,7 @@ extern "C" {
 // AXValue types, from AXValue.h.
 const K_AX_VALUE_CG_POINT: u32 = 1;
 const K_AX_VALUE_CG_SIZE: u32 = 2;
-const K_CF_NUMBER_SINT32: u32 = 3;
+
 
 // CGWindowList options, from CGWindow.h.
 const K_CG_WINDOW_LIST_OPTION_ALL: u32 = 0;
@@ -328,7 +326,7 @@ fn copy_actions(element: AXUIElementRef) -> Vec<String> {
                 }
             }
         }
-        CFRelease(names as *mut c_void);
+        CFRelease(names);
     }
     result
 }
@@ -352,7 +350,7 @@ fn dict_value(dict: CFDictionaryRef, key: &str) -> Option<CFTypeRef> {
     }
     let mut value: *const c_void = std::ptr::null();
     let present = unsafe {
-        CFDictionaryGetValueIfPresent(dict, cf_key.0 as *const c_void, &mut value)
+        CFDictionaryGetValueIfPresent(dict, cf_key.0, &mut value)
     };
     if present != 0 && !value.is_null() {
         Some(value as CFTypeRef)
@@ -440,7 +438,7 @@ impl Default for MacPlatform {
 ///
 /// Shared by window captures and by the overlay's glyph, so a glyph is never an
 /// asset on disk: it is rendered and encoded on demand.
-pub fn encode_rgba_png(width: u32, height: u32, pixels: &[u8]) -> Result<Vec<u8>, ()> {
+pub fn encode_rgba_png(width: u32, height: u32, pixels: &[u8]) -> Option<Vec<u8>> {
     unsafe {
         let bytes_per_row = (width * 4) as usize;
         let provider = CGDataProviderCreateWithData(
@@ -450,7 +448,7 @@ pub fn encode_rgba_png(width: u32, height: u32, pixels: &[u8]) -> Result<Vec<u8>
             std::ptr::null(),
         );
         if provider.is_null() {
-            return Err(());
+            return None;
         }
         // kCGImageAlphaLast (3) | kCGBitmapByteOrder32Big (0): the pixel order the
         // glyph rasterizer produces, straight alpha.
@@ -461,38 +459,38 @@ pub fn encode_rgba_png(width: u32, height: u32, pixels: &[u8]) -> Result<Vec<u8>
         );
         CGDataProviderRelease(provider);
         if image.is_null() {
-            return Err(());
+            return None;
         }
         let result = encode_image_to_png(image);
-        CFRelease(image as *mut c_void);
+        CFRelease(image);
         result
     }
 }
 
-fn encode_image_to_png(image: *mut c_void) -> Result<Vec<u8>, ()> {
+fn encode_image_to_png(image: *mut c_void) -> Option<Vec<u8>> {
     unsafe {
         let data = CFDataCreateMutable(std::ptr::null_mut(), 0);
         if data.is_null() {
-            return Err(());
+            return None;
         }
         let kind = png_type();
         let destination = CGImageDestinationCreateWithData(data, kind, 1);
         if destination.is_null() {
             CFRelease(data);
-            return Err(());
+            return None;
         }
         CGImageDestinationAddImage(destination, image, std::ptr::null());
         let finalised = CGImageDestinationFinalize(destination);
         CFRelease(destination);
         if !finalised {
             CFRelease(data);
-            return Err(());
+            return None;
         }
         let length = CFDataGetLength(data) as usize;
         let bytes = CFDataGetBytePtr(data);
         let result = std::slice::from_raw_parts(bytes, length).to_vec();
         CFRelease(data);
-        Ok(result)
+        Some(result)
     }
 }
 
@@ -509,7 +507,7 @@ pub fn enumerate_windows(pid: Option<i32>, on_screen_only: bool) -> Vec<Window> 
         let dicts = list as CFArrayRef;
         let count = CFArrayGetCount(dicts);
         for index in 0..count {
-            let item = CFArrayGetValueAtIndex(dicts, index) as *mut c_void;
+            let item = CFArrayGetValueAtIndex(dicts, index);
             if item.is_null() {
                 continue;
             }
@@ -529,13 +527,11 @@ pub fn enumerate_windows(pid: Option<i32>, on_screen_only: bool) -> Vec<Window> 
                 let bounds_dict = bounds;
                 let read = |key: &str| -> f64 {
                     let Some(value) = dict_value(bounds_dict, key) else { return 0.0 };
-                    unsafe {
-                        // kCFNumberDoubleType (13) — the bounds dictionary stores
-                        // its four numbers as doubles.
-                        let mut out: f64 = 0.0;
-                        CFNumberGetValue(value, 13, &mut out as *mut f64 as *mut c_void);
-                        out
-                    }
+                    // kCFNumberDoubleType (13): the bounds dictionary stores its
+                    // four numbers as doubles.
+                    let mut out: f64 = 0.0;
+                    CFNumberGetValue(value, 13, &mut out as *mut f64 as *mut c_void);
+                    out
                 };
                 x = read("X"); y = read("Y"); w = read("Width"); h = read("Height");
             }
@@ -552,7 +548,7 @@ pub fn enumerate_windows(pid: Option<i32>, on_screen_only: bool) -> Vec<Window> 
                 x, y, width: w, height: h, on_screen,
             });
         }
-        CFRelease(list as *mut c_void);
+        CFRelease(list);
     }
     result
 }
@@ -706,7 +702,7 @@ pub fn window_scale(window: &Window) -> f64 {
             };
         }
     }
-    scale.max(1.0).min(4.0).into_scale(window)
+    scale.clamp(1.0, 4.0).into_scale(window)
 }
 
 /// Clamp and normalise the scale; separated so the guard above stays readable.
@@ -901,7 +897,7 @@ fn resolve_node(pid: i32, window_id: i64, want: usize) -> Option<*mut c_void> {
 pub fn capture_window(window: &Window, max_dimension: Option<u32>) -> Result<Capture, Error> {
     unsafe {
         let image = CGWindowListCreateImage(
-            &CG_RECT_NULL as *const CGRectNull as *const c_void,
+            &CG_RECT_NULL as *const CGRectNull as *const _,
             K_CG_WINDOW_LIST_INCLUDING_WINDOW,
             window.window_id as u32,
             K_CG_WINDOW_IMAGE_BOUNDS_IGNORE_FRAMING | K_CG_WINDOW_IMAGE_BEST_RESOLUTION,
@@ -911,8 +907,8 @@ pub fn capture_window(window: &Window, max_dimension: Option<u32>) -> Result<Cap
                 "window capture returned no image; Screen Recording permission is required",
             ));
         }
-        let width = CGImageGetWidth(image);
-        let height = CGImageGetHeight(image);
+        let width = CGImageGetWidth(image) as u32;
+        let height = CGImageGetHeight(image) as u32;
         let png = encode_png(image, max_dimension)?;
         CFRelease(image);
 
@@ -939,7 +935,7 @@ fn encode_png(image: *mut c_void, max_dimension: Option<u32>) -> Result<Vec<u8>,
         }
         let dest = CGImageDestinationCreateWithData(data, png_type(), 1);
         if dest.is_null() {
-            CFRelease(data as *mut c_void);
+            CFRelease(data);
             return Err(Error::operation("could not create a PNG encoder"));
         }
         // A max_dimension cap is applied by the caller resampling the PNG afterwards;
@@ -949,7 +945,7 @@ fn encode_png(image: *mut c_void, max_dimension: Option<u32>) -> Result<Vec<u8>,
         let ok = CGImageDestinationFinalize(dest);
         CFRelease(dest);
         if !ok {
-            CFRelease(data as *mut c_void);
+            CFRelease(data);
             return Err(Error::operation("PNG encoding failed"));
         }
         let bytes = CFDataGetLength(data);
@@ -957,7 +953,7 @@ fn encode_png(image: *mut c_void, max_dimension: Option<u32>) -> Result<Vec<u8>,
         let mut out = Vec::with_capacity(bytes as usize);
         std::ptr::copy_nonoverlapping(ptr, out.as_mut_ptr(), bytes as usize);
         out.set_len(bytes as usize);
-        CFRelease(data as *mut c_void);
+        CFRelease(data);
         Ok(out)
     }
 }
@@ -986,8 +982,10 @@ fn decode_png(png: &[u8]) -> Result<*mut c_void, Error> {
 
 fn png_type() -> *mut c_void {
     // kUTTypePNG from CoreServices; hardcoded to avoid a MobileCoreServices link.
-    unsafe { CFStringCreateWithCString(std::ptr::null_mut(),
-        b"public.png\0".as_ptr() as *const std::ffi::c_char, 0x08000100) as *mut c_void }
+    unsafe {
+        CFStringCreateWithCString(std::ptr::null_mut(),
+            b"public.png\0".as_ptr() as *const std::ffi::c_char, K_CF_STRING_ENCODING_UTF8)
+    }
 }
 
 // ---- input -------------------------------------------------------------------
@@ -1221,7 +1219,7 @@ pub fn screens_union() -> serde_json::Value {
         let mut max_x = f64::MIN;
         let mut max_y = f64::MIN;
         for display in displays.iter().take(actual as usize) {
-            let bounds = CGDisplayBounds(*display as u32);
+            let bounds = CGDisplayBounds(*display);
             min_x = min_x.min(bounds.x);
             min_y = min_y.min(bounds.y);
             max_x = max_x.max(bounds.x + bounds.width);
@@ -1370,7 +1368,7 @@ pub fn insert_text(pid: i32, window_id: i64, index: usize, text: &str) -> Result
         let focus_attribute = AttrName::new(attrs::FOCUSED);
         unsafe {
             AXUIElementSetAttributeValue(node, focus_attribute.0,
-                kcf_boolean_true() as *mut c_void)
+                kcf_boolean_true())
         };
         std::thread::sleep(std::time::Duration::from_millis(40));
         let attribute = AttrName::new(attrs::SELECTED_TEXT);
@@ -1460,7 +1458,7 @@ pub fn helper_path() -> String {
 
 /// All running applications a human could approve.
 pub fn running_apps() -> Vec<AppInfo> {
-    use objc2_app_kit::NSRunningApplication;
+    
     let all = objc2_app_kit::NSWorkspace::sharedWorkspace().runningApplications();
     let mut result = Vec::new();
     for app in all.iter() {
@@ -1474,7 +1472,7 @@ pub fn running_apps() -> Vec<AppInfo> {
             name,
             path: String::new(),
             running: true,
-            pid: Some(app.processIdentifier() as i32),
+            pid: Some(app.processIdentifier()),
         });
     }
     result.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
@@ -1523,7 +1521,7 @@ fn read_bundle_id(path: &std::path::Path) -> String {
     // The plist is either XML or binary. The XML form is what third-party apps
     // ship; for the binary form the bundle id is still present as a literal
     // string, so a targeted scan finds it without a plist parser.
-    if let Some(text) = std::str::from_utf8(&text).ok() {
+    if let Ok(text) = std::str::from_utf8(&text) {
         if let Some(after) = text.split("<key>CFBundleIdentifier</key>").nth(1) {
             if let Some(start) = after.find("<string>") {
                 if let Some(end) = after.find("</string>") {

@@ -79,6 +79,11 @@ try {
     section('screenshot')
     if (!permissions.screen_recording) {
       console.log('  skipped: Screen Recording is not granted')
+    } else if (permissions.session_locked === true) {
+      // ScreenCaptureKit refuses to start a stream against a locked session, which
+      // is the system protecting the login window. Skipped rather than failed, for
+      // the same reason as the tree check below.
+      console.log('  skip  capture: the session is locked, so ScreenCaptureKit will not start a stream')
     } else {
       const shot = await client.call('screenshot', { window_id: target.window_id })
       const bytes = Buffer.from(shot.data, 'base64')

@@ -136,6 +136,11 @@ try {
   console.log('\nscreenshot')
   if (!screenRecording) {
     console.log('  skipped: Screen Recording not granted')
+  } else if (permissions.value.session_locked === true) {
+    // ScreenCaptureKit refuses to start a stream while the session is locked, which
+    // is the system protecting the login window. Skipped for the same reason the
+    // accessibility check is: a run with the Mac asleep is not a regression.
+    console.log('  skip  capture: the session is locked, so ScreenCaptureKit will not start a stream')
   } else {
     const shot = await run('glint_screenshot', { window_id: target.window_id, max_dimension: 1200 })
     check('metadata block rendered', shot.content.some((block) => block.type === 'text'))

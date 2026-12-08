@@ -11,7 +11,6 @@
 //! macOS and Windows, and what makes the drawing testable without a screen.
 
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -156,7 +155,7 @@ impl Default for CursorPreferences {
 }
 
 impl CursorPreferences {
-    pub fn load(directory: &PathBuf) -> Self {
+    pub fn load(directory: &std::path::Path) -> Self {
         let path = directory.join("cursor.json");
         std::fs::read_to_string(path)
             .ok()
@@ -164,7 +163,7 @@ impl CursorPreferences {
             .unwrap_or_default()
     }
 
-    pub fn save(&self, directory: &PathBuf) {
+    pub fn save(&self, directory: &std::path::Path) {
         let path = directory.join("cursor.json");
         if let Err(error) = std::fs::create_dir_all(directory) {
             eprintln!("cursor.json directory failed: {error}");
@@ -180,7 +179,7 @@ impl CursorPreferences {
         }
     }
 
-    pub fn config_path(&self, directory: &PathBuf) -> String {
+    pub fn config_path(&self, directory: &std::path::Path) -> String {
         directory.join("cursor.json").display().to_string()
     }
 
@@ -320,8 +319,6 @@ pub fn rasterize(theme: &CursorTheme, pixel_scale: f64) -> Option<Glyph> {
 
 /// The classic pointer silhouette, in points inside the glyph box.
 fn arrow_points(w: f64, h: f64) -> Vec<(f64, f64)> {
-    let s = w.min(h) / 15.0;
-    let _ = s;
     vec![
         (0.5, 0.5),
         (0.5, h * 0.80),
@@ -395,9 +392,8 @@ fn fill_circle(glyph: &mut Glyph, cx: f64, cy: f64, radius: f64, color: [u8; 4])
     let width = glyph.width;
     let height = glyph.height;
     for y in 0..height {
-        let mut covered = 0u32;
         for x in 0..width {
-            covered = 0;
+            let mut covered = 0u32;
             for sy in 0..SUPERSAMPLE {
                 for sx in 0..SUPERSAMPLE {
                     let px = x as f64 + (sx as f64 + 0.5) / SUPERSAMPLE as f64;
