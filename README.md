@@ -254,6 +254,19 @@ reload, so the pointer does not blink out between turns.
 - Xcode command line tools
 - Node 20+
 
+## Platform status
+
+| Platform | State |
+| --- | --- |
+| macOS | Complete and verified: install, capture, accessibility, background input, overlay, tiers, scopes |
+| Windows | Implemented, **not verified** — has not compiled or run. See [native/Windows/STATUS.md](native/Windows/STATUS.md) |
+| Linux | Not implemented. X11 has no per-window input injection, so only XTEST exists and it necessarily moves the real pointer, which contradicts this project's core constraint |
+
+The native layer is split into `Contract/` (shared protocols), `Sources/` (macOS,
+gated by `#if os(macOS)`), and `Windows/` (gated by `#if os(Windows)`), so one
+repository builds on both. Adding a platform means implementing eight small
+protocols, not rewriting the action layer.
+
 ## Known limits
 
 - Some apps ignore posted events even when delivery succeeds. Try
