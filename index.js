@@ -12,7 +12,8 @@ import { mkdir, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { HelperClient, HelperError } from './lib/helper-client.js'
-import { helperReady, helperMissingMessage, resolveHelperPath } from './lib/resolve-helper.js'
+import { helperMissingMessage } from './lib/resolve-helper.js'
+import { ensureHelper } from './lib/ensure-helper.js'
 import { tools } from './lib/tool-schemas.js'
 import { accessTools } from './lib/scope-schemas.js'
 import { cursorThemeTools } from './lib/cursor-schemas.js'
@@ -77,7 +78,16 @@ the exact pixel size, so take a fresh screenshot after any resize.
 ### First-run checklist
 If a tool reports \`PERMISSION_REQUIRED\`, call \`glint_permissions\` with
 \`request: true\`, tell the user which System Settings pane to confirm, and retry
-once they confirm. Never claim success for an action you did not observe.`
+once they confirm. Never claim success for an action you did not observe.
+
+If a tool reports that the **native helper** is missing, the plugin could not
+install it automatically. The fix is one command, and it is safe to run:
+
+    node ~/.dsh/local-plugins/glint/scripts/install-helper.mjs
+
+Run it with the shell tool, then call the tool again. Do not tell the user to
+install Xcode: the installer downloads a prebuilt helper, and only falls back to
+compiling when no artifact matches this Mac.`
 
 /** Normalise helper failures into actionable tool errors. */
 function fail(error, hint) {
@@ -104,19 +114,50 @@ export async function apply(ctx, config = {}) {
   if (process.platform !== 'darwin') {
     throw new Error('dsh-computer-use currently supports macOS only')
   }
-  const helperPath = config.helperPath ?? process.env.DSH_CU_HELPER_PATH ?? resolveHelperPath()
-  if (!helperPath || !helperReady()) throw new Error(helperMissingMessage())
+  // The helper is resolved lazily and installed on demand. Failing here instead
+  // would make a missing helper look like a broken plugin: DSH would refuse to
+  // mount, the user would see an error with no tool to act on, and the only fix
+  // would be a shell command they were never told about.
+  //
+  // A failed auto-install surfaces on the first tool call with the installer's
+  // own output, which names the real cause (no network, read-only /Applications,
+  // wrong macOS version) instead of a guess.
+  const configuredPath = config.helperPath ?? process.env.DSH_CU_HELPER_PATH
+  const helperPromise = ensureHelper({
+    configuredPath,
+    autoInstall: config.autoInstallHelper !== false,
+    log: (message) => process.stderr.write(`[glint] ${message}\n`),
+  })
+  helperPromise.catch(() => { /* surfaced per call; do not crash the host */ })
 
-  const client = new HelperClient({ helperPath })
-  const call = (method, params, exec) => client.call(method, params, {
-    signal: exec?.signal,
-    timeoutMs: method === 'screenshot' || method === 'zoom' ? 45_000 : undefined,
-  }).catch((error) => { throw fail(error) })
+  // HelperClient needs a path up front, so the client is created after resolution
+  // and cached. Calls await this before touching it.
+  let client
+  const getClient = async () => {
+    if (client) return client
+    const helperPath = await helperPromise
+    client = new HelperClient({ helperPath })
+    return client
+  }
+  const clientReady = getClient()
+  // Every call resolves the client first, which is what makes a missing helper
+  // install itself on the first tool call instead of at load time.
+  const call = async (method, params, exec) => {
+    const active = await getClient()
+    return active.call(method, params, {
+      signal: exec?.signal,
+      timeoutMs: method === 'screenshot' || method === 'zoom' ? 45_000 : undefined,
+    }).catch((error) => { throw fail(error) })
+  }
 
   // Start the helper eagerly so the virtual cursor appears before the first tool
-  // call and TCC grants are attributed early.
-  const startup = client.ensureStarted().catch((error) => { throw fail(error) })
-  ctx.effect(() => () => { void client.close() }, 'dsh-computer-use.helper')
+  // call and TCC grants are attributed early. A failure here is not fatal: the
+  // per-call path reports it with full context.
+  const startup = clientReady
+    .then((active) => active.ensureStarted())
+    .catch((error) => { throw fail(error) })
+  startup.catch(() => { /* reported per call */ })
+  ctx.effect(() => () => { void client?.close() }, 'dsh-computer-use.helper')
 
   // ---- Image tools -------------------------------------------------------------
   //

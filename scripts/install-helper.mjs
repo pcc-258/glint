@@ -135,12 +135,17 @@ function buildFromSource() {
       '  xcode-select --install',
     ].join('\n'))
   }
+  // --no-install: the build script only stages; installBundle() below performs
+  // the single install to the fixed path. Letting both install would copy the
+  // bundle twice and, worse, let the two locations drift apart.
   const build = spawnSync('bash', [join(ROOT, 'scripts', 'build-native.sh'), '--no-install'], {
     stdio: 'inherit',
     env: { ...process.env },
   })
   if (build.status !== 0) fail('the source build failed')
-  return join(ROOT, 'native', 'bin', `${APP_NAME}.app`)
+  const staged = join(ROOT, 'native', 'bin', `${APP_NAME}.app`)
+  if (!existsSync(staged)) fail(`the build reported success but produced no bundle at ${staged}`)
+  return staged
 }
 
 // ---- main ------------------------------------------------------------------

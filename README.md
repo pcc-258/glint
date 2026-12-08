@@ -61,6 +61,44 @@ Requirements: macOS 14+, Node 20+, and DeepSeek Harness already installed. **No
 Xcode and no compiler needed** — the installer fetches a ready helper from the
 release.
 
+### If you are an agent installing this
+
+Do it in three steps. Do not ask the user to run anything except the permission
+step, which macOS requires a human to do.
+
+```bash
+# 1. Install everything except permissions (idempotent; safe to re-run)
+curl -fsSL https://raw.githubusercontent.com/pcc-258/glint/main/install.sh | bash
+
+# 2. Check what is still missing
+cd ~/.dsh/local-plugins/glint && node scripts/perm-status.mjs
+
+# 3. Only if step 2 reports a miss, ask the user to flip the two switches,
+#    then re-read the grants:
+cd ~/.dsh/local-plugins/glint && node scripts/request-permissions.mjs --restart
+```
+
+Expected output of step 2 when everything works:
+
+```
+accessibility=true screen_recording=true pid=12345
+```
+
+If it prints `false`, that permission is the only thing blocking you. Call
+`glint_permissions` with `request: true` to open the right System Settings pane.
+
+**Common failure and its fix:**
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| `helper is missing` from a tool | helper never installed | `node ~/.dsh/local-plugins/glint/scripts/install-helper.mjs` |
+| `PERMISSION_REQUIRED` | TCC not granted | ask the user, then `--restart` |
+| tools missing entirely | plugin not mounted | restart DeepSeek Harness |
+| `x86_64` Mac | no artifact for this CPU | the installer compiles instead; needs `xcode-select --install` |
+
+`install.sh` is idempotent: re-running it updates an existing checkout rather than
+failing, so it is always safe to retry.
+
 <details>
 <summary>Other ways to install</summary>
 
