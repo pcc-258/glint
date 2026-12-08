@@ -111,7 +111,7 @@ jobs:
           if (-not $env:SWIFT_BIN) {
             Write-Host "::warning::no SWIFT_BIN set; skipping the Swift typecheck."
             Write-Host "::warning::The bridge is still verified above. See native/Windows/STATUS.md."
-            Write-Host "SKIP_TOOLCHAIN=1" | Out-File -FilePath $env:GITHUB_ENV -Append
+            Add-Content -Path $env:GITHUB_ENV -Value "SKIP_TOOLCHAIN=1"
           } else {
             Write-Host "using toolchain at $env:SWIFT_BIN"
           }
@@ -119,8 +119,8 @@ jobs:
       - name: Show the toolchain
         shell: pwsh
         run: |
-          if ($env:SKIP_TOOLCHAIN -eq '1') {
-            Write-Host "::warning::skipping compilation: the toolchain is unavailable on this runner"
+          if (-not $env:SWIFT_BIN) {
+            Write-Host "::warning::skipping the Swift typecheck: no toolchain on this runner"
             exit 0
           }
           # Capture stdout and stderr together: swiftc's startup failure prints to
@@ -138,7 +138,7 @@ jobs:
       - name: Typecheck the contract and the Windows implementation
         shell: pwsh
         run: |
-          if ($env:SKIP_TOOLCHAIN -eq '1') { exit 0 }
+          if (-not $env:SWIFT_BIN) { exit 0 }
           $compiler = Join-Path $env:SWIFT_BIN 'swiftc.exe'
           & $compiler -typecheck `
             native/Contract/PlatformContract.swift `
