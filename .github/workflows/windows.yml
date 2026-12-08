@@ -37,49 +37,27 @@ jobs:
       - name: Unpack the Swift toolchain
         shell: pwsh
         run: |
-          # Native commands must not abort the script before the exit code is read;
-          # pwsh's default error behaviour on Windows runners would do exactly that
-          # and hide the reason.
-          $ErrorActionPreference = 'Continue'
-          # The Windows artifact ships as a self-extracting archive; unpacking avoids
-          # the installer's silent-failure mode entirely.
+          # The .zip build is a plain archive: no bootstrapper, no installer, nothing
+          # that can fail silently or need a desktop session. Every .exe path tried
+          # before this either 404'd or refused to run on the runner.
           $version = '6.1'
-          $artifact = "https://download.swift.org/swift-$version-release/windows10/swift-$version-RELEASE/swift-$version-RELEASE-windows10.exe"
-          Write-Host "artifact: $artifact"
+          $archive = "https://download.swift.org/swift-$version-release/windows10/swift-$version-RELEASE/swift-$version-RELEASE-windows10.zip"
+          Write-Host "artifact: $archive"
+
+          $zipPath = Join-Path $env:RUNNER_TEMP 'swift.zip'
+          Invoke-WebRequest -Uri $archive -OutFile $zipPath -MaximumRedirection 5
+          Write-Host "downloaded $([math]::Round((Get-Item $zipPath).Length / 1MB)) MB"
 
           $target = Join-Path $env:RUNNER_TEMP 'swift'
-          New-Item -ItemType Directory -Force -Path $target | Out-Null
+          Expand-Archive -Path $zipPath -DestinationPath $target -Force
+          Write-Host "unpacked to $target"
 
-          $archive = Join-Path $env:RUNNER_TEMP 'swift.zip'
-          Invoke-WebRequest -Uri $artifact -OutFile $archive
-          Write-Host "downloaded $([math]::Round((Get-Item $archive).Length / 1MB)) MB"
-
-          # The artifact is a WiX burn bootstrapper, not a 7z archive. Running it with
-          # /layout extracts the MSIs beside it; /quiet then installs from those.
-          # Layout avoids the network path the plain installer took and failed on.
-          $layout = Join-Path $env:RUNNER_TEMP 'swift-layout'
-          New-Item -ItemType Directory -Force -Path $layout | Out-Null
-          # Capture output: the bootstrapper writes its reason to stderr and exits
-          # non-zero, and pwsh otherwise swallows both.
-          $output = & $archive /layout $layout /quiet /norestart 2>&1
-          $code = $LASTEXITCODE
-          $output | ForEach-Object { Write-Host "  $_" }
-          if ($code -ne 0) { throw "layout extraction failed with exit code $code" }
-          Write-Host "layout:"
-          Get-ChildItem $layout | Select-Object -First 10 | ForEach-Object { Write-Host "  $($_.Name)" }
-
-          # Install every extracted MSI quietly, in sequence.
-          $msis = Get-ChildItem $layout -Filter '*.msi' -Recurse
-          if ($msis.Count -eq 0) { throw "the layout produced no MSI packages" }
-          foreach ($msi in $msis) {
-            Write-Host "installing $($msi.Name)"
-            Start-Process -FilePath 'msiexec.exe' -ArgumentList "/i `"$($msi.FullName)`" /quiet /norestart" -Wait
-          }
-
-          $swiftc = Get-ChildItem $target -Recurse -Filter 'swiftc.exe' |
+          $swiftc = Get-ChildItem $target -Recurse -Filter 'swiftc.exe' -ErrorAction SilentlyContinue |
             Select-Object -First 1
           if ($null -eq $swiftc) {
-            throw "no swiftc.exe in the unpacked toolchain"
+            Write-Host "top level of the archive:"
+            Get-ChildItem $target | ForEach-Object { Write-Host "  $($_.Name)" }
+            throw "no swiftc.exe in the unpacked archive"
           }
           $swiftBin = Split-Path -Parent $swiftc.FullName
           $swiftBin | Out-File -FilePath $env:GITHUB_PATH -Append
