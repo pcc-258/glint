@@ -77,6 +77,27 @@ jobs:
           $swiftBin | Out-File -FilePath $env:GITHUB_PATH -Append
           Write-Host "toolchain: $swiftBin"
 
+      - name: Activate the MSVC environment
+        shell: pwsh
+        run: |
+          # swiftc.exe links against the MSVC runtime and needs INCLUDE/LIB/PATH from
+          # Visual Studio. Without this it fails to start and prints nothing, which is
+          # exactly what earlier runs showed. vswhere ships on the runner image.
+          $vswhere = "$env:ProgramFiles(x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path $vswhere)) { Write-Host "::warning::vswhere not found"; exit 0 }
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { Write-Host "::warning::no MSVC toolset found"; exit 0 }
+          $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          Write-Host "using $vcvars"
+          # vcvars is a batch file, so its environment is captured by running cmd and
+          # emitting the resulting vars.
+          cmd /c "`"$vcvars`" && set" | ForEach-Object {
+            if ($_ -match '^([^=]+)=([^=]+)$') {
+              "$($matches[1])=$($matches[2])" | Out-File -FilePath $env:GITHUB_ENV -Append
+            }
+          }
+          Write-Host "MSVC environment exported"
+
       - name: Show the toolchain
         shell: pwsh
         run: |
