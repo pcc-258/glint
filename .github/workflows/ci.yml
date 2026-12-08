@@ -9,7 +9,7 @@ on:
 jobs:
   native-build:
     name: Build native helper
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -41,7 +41,7 @@ jobs:
 
   plugin-checks:
     name: Plugin checks
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
 
