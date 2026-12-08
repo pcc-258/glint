@@ -80,11 +80,16 @@ jobs:
           }
           if (-not $cl) { throw "cl.exe not found" }
           Write-Host "compiler: $cl"
-          & $cl /nologo /std:c++17 /EHsc /W3 /c `
+          # Capture both streams: cl writes diagnostics to stdout but pwsh only shows
+          # the throw site otherwise.
+          $ErrorActionPreference = 'Continue'
+          $out = & $cl /nologo /std:c++17 /EHsc /W3 /c `
             /I native/Windows `
             /Fo:"$env:RUNNER_TEMP/uia_bridge.obj" `
-            native/Windows/uia_bridge.cpp
-          if ($LASTEXITCODE -ne 0) { throw "bridge compile failed" }
+            native/Windows/uia_bridge.cpp 2>&1
+          $code = $LASTEXITCODE
+          $out | ForEach-Object { Write-Host "  $_" }
+          if ($code -ne 0) { throw "bridge compile failed with exit code $code" }
           Write-Host "bridge compiled"
 
       - name: Install the Swift toolchain
