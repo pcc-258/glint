@@ -62,6 +62,14 @@ thread_local! {
 }
 
 /// The macOS overlay.
+/// How long a human is given to answer the approval dialog.
+///
+/// A prompt that can never be answered must not hang the tool: with the screen
+/// locked, for instance, nothing can be clicked, and a blocking modal would hold the
+/// request until the host's own timeout. Two minutes is long enough for someone
+/// reading the text and short enough to fail visibly.
+const ANSWER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
+
 pub struct MacOverlay {
     state: Arc<Mutex<OverlayState>>,
     /// Set once AppKit is running, so a call before then does not try to draw.
@@ -92,6 +100,13 @@ impl MacOverlay {
     /// Mark the overlay as ready. Called once the application object exists.
     pub fn mark_ready(&self) {
         self.ready.store(true, Ordering::SeqCst);
+        // Draw immediately: the first impression of the product is that a pointer
+        // already exists, rather than that one appears on the first click.
+        self.request_redraw();
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::SeqCst)
     }
 
     /// Queue a redraw. Safe to call from any thread and any state.
@@ -163,7 +178,13 @@ impl MacOverlay {
             app.setActivationPolicy(previous);
             let _ = sender.send(choice);
         });
-        receiver.recv().unwrap_or(AccessChoice::Deny)
+        match receiver.recv_timeout(ANSWER_DEADLINE) {
+            Ok(choice) => choice,
+            Err(_) => {
+                eprintln!("[glint] the approval dialog was never answered; refusing");
+                AccessChoice::Deny
+            }
+        }
     }
 
     /// Decode a PNG the user chose, so a corrupt file fails before it is saved.
@@ -443,8 +464,12 @@ pub fn run_app() -> ! {
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     app.activate();
     // `finishLaunching` is what makes the application object fully usable when it
-    // was not started through its own bundle's main entry point.
+    // was not started through its own bundle's main entry point. Without it a modal
+    // alert has no run loop to sit in, and a panel created here never appears.
     app.finishLaunching();
+    // Only now can the overlay draw and a dialog be presented, so this is where
+    // the platform is told the UI thread is up.
+    crate::state::state().platform.mark_ui_ready();
     app.run();
     // `run` returns only after `stop`, which nothing calls; exiting is the correct
     // end of the process either way.

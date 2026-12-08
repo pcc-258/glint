@@ -201,6 +201,21 @@ pub trait Platform {
     /// `"macos"` or `"windows"`, reported to the host.
     fn name(&self) -> &'static str;
 
+    /// Tell the platform its UI thread is up, so the overlay may draw and dialogs
+    /// may be presented.
+    ///
+    /// Until this is called, both are refused rather than attempted: an
+    /// `NSApplication` that has not finished launching cannot show a modal alert, and
+    /// a panel created before it exists never appears. Reporting the flag rather than
+    /// assuming it is what makes that checkable from a tool call.
+    fn mark_ui_ready(&self) {}
+
+    /// Whether the UI thread is up. Reported to the host so a "no dialog appeared"
+    /// report can be explained instead of guessed at.
+    fn ui_ready(&self) -> bool {
+        true
+    }
+
     /// True when input can reach a background window without moving the pointer.
     ///
     /// This is the project's defining constraint. A platform that cannot do it must
@@ -294,6 +309,7 @@ pub fn permission_report(platform: &dyn Platform) -> serde_json::Value {
         "bundle_id": platform.bundle_id(),
         "platform": platform.name(),
         "background_input": platform.supports_background_input(),
+        "ui_ready": platform.ui_ready(),
     })
 }
 

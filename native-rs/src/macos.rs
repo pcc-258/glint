@@ -1678,6 +1678,14 @@ impl crate::platform::Platform for MacPlatform {
 
     fn name(&self) -> &'static str { "macos" }
 
+    fn mark_ui_ready(&self) {
+        self.overlay.mark_ready();
+    }
+
+    fn ui_ready(&self) -> bool {
+        self.overlay.is_ready()
+    }
+
     /// `CGEventPostToPid` delivers into the target process's own event stream, so
     /// the pointer never moves and focus never changes.
     fn supports_background_input(&self) -> bool { true }

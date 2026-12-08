@@ -56,6 +56,10 @@ impl WindowsOverlay {
     pub fn mark_ready(&self) {
         self.ready.store(true, Ordering::SeqCst);
     }
+
+    pub fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::SeqCst)
+    }
 }
 
 impl crate::platform::Overlay for WindowsOverlay {

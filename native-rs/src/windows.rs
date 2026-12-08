@@ -21,26 +21,29 @@ use crate::platform::{
 };
 use crate::protocol::Error;
 
-use std::sync::Mutex;
-use windows::core::{Interface, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use std::cell::RefCell;
+
+use windows::Win32::Foundation::{BOOL, HANDLE, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, CreateCompatibleDC, CreateDIBSection,
-    DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
+    DeleteDC, DeleteObject, GetDC, HDC, ReleaseDC, SelectObject, HGDIOBJ,
 };
+use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::UI::Accessibility::{
-    IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
-    IUIAutomationValuePattern, UIA_InvokePatternId, UIA_ValuePatternId,
-    CUIAutomation, UIA_ControlTypePropertyId, UIA_NamePropertyId, UIA_ValueValuePropertyId,
-    UIA_BoundingRectanglePropertyId, UIA_IsEnabledPropertyId, UIA_HasKeyboardFocusPropertyId,
+    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
+    IUIAutomationValuePattern, UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId,
+    UIA_HasKeyboardFocusPropertyId, UIA_InvokePatternId, UIA_IsEnabledPropertyId,
+    UIA_LocalizedControlTypePropertyId, UIA_NamePropertyId, UIA_ValuePatternId,
+    UIA_ValueValuePropertyId,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{MapVirtualKeyW, MAPVK_VK_TO_VSC};
+use windows::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_VSC, MapVirtualKeyW};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
-    PostMessageW, PrintWindow, PW_RENDERFULLCONTENT, WM_CHAR, WM_KEYDOWN, WM_KEYUP,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    PW_RENDERFULLCONTENT, PostMessageW, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
+    WM_RBUTTONUP,
 };
+use windows::core::{BSTR, IUnknown, PCWSTR};
 
 /// Windows message parameters for a click at a client-relative point.
 const MK_LBUTTON: usize = 0x0001;
@@ -226,6 +229,14 @@ impl crate::platform::Platform for WindowsPlatform {
 
     fn name(&self) -> &'static str {
         "windows"
+    }
+
+    fn mark_ui_ready(&self) {
+        self.overlay.mark_ready();
+    }
+
+    fn ui_ready(&self) -> bool {
+        self.overlay.is_ready()
     }
 
     /// `PostMessage` queues into the target's own procedure, so the pointer and the

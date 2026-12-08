@@ -44,6 +44,12 @@ try {
   const permissions = await client.call('permissions')
   check('helper is running', processAlive(permissions.helper_pid), `pid ${permissions.helper_pid}`)
   check('helper owns a bundle identity', Boolean(permissions.bundle_id), permissions.bundle_id)
+  // The overlay can only draw and a dialog can only be presented once AppKit's run
+  // loop is up. A false here means the pointer was never painted and every approval
+  // would be refused, so it is worth asserting directly rather than inferring it
+  // from whether something appeared on screen.
+  check('UI thread is up, so the overlay can draw', permissions.ui_ready !== false,
+    `ui_ready=${permissions.ui_ready}`)
 
   section('permissions')
   console.log(`  accessibility:    ${permissions.accessibility ? 'granted' : 'MISSING'}`)
