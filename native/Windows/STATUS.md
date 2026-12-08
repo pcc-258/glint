@@ -43,29 +43,45 @@ Design decisions are based on documented platform behaviour, not guesswork:
   the `withCString(encodedAs:)` overloads.
 - **It has not run.** No click delivered, no window captured, no tree read.
 
-## Why the CI job does not prove compilation
+## Where CI stands
 
-`.github/workflows/windows.yml` is `continue-on-error` and does not currently reach
-its typecheck step. Ten attempts to install a Swift toolchain on `windows-latest`
-failed:
+`.github/workflows/windows.yml` is `continue-on-error` and runs in two parts.
+
+**The bridge compiles: verified.** `cl.exe` compiles `uia_bridge.cpp` on every push.
+Six real errors were found and fixed this way:
+
+| Error | Cause |
+| --- | --- |
+| `UIA_PATTERN_ID` undefined | no such SDK type; pattern ids are plain ints |
+| `UIA_AUTOMATION_ELEMENT_ID` undefined | no such type; automation id is a `BSTR` |
+| `long*` vs `CONTROLTYPEID*` | `get_CurrentControlType` takes `CONTROLTYPEID` |
+| `VARIANT_BOOL*` vs `BOOL*` | is-enabled and has-focus take `BOOL` |
+| missing `)` | a `static_cast` was left unclosed |
+| `std::min` mismatched | one argument was `int32_t`, the other `int` |
+
+**The Swift half does not compile yet: toolchain acquisition is unsolved.** Attempts
+so far:
 
 | Attempt | Result |
 | --- | --- |
-| `compnerd/gha-setup-swift` with a pinned tag | release asset 404 |
+| `compnerd/gha-setup-swift` with a pinned tag | asset 404 |
 | the same action with `swift-version` + `swift-build` | 404 |
 | the same action with no inputs | the action requires `swift-version` |
 | official `.exe` with `/quiet` | installed nothing to `C:\Library\Developer` |
 | `7z x` on the `.exe` | not a 7z archive |
-| `.exe` with `/layout`, then install the MSIs | bootstrapper would not run on the runner |
+| `.exe` with `/layout`, then MSIs | bootstrapper exits without a code |
 | official `.zip` | the URL 404s; only an `.exe` is published |
+| `Start-Process -Wait` on the `.exe` | hung past five minutes |
 
-Two of those failures were diagnosable only after adding output capture, because
-`pwsh` hides native-command stderr and the installer fails silently. The remaining
-obstacle is toolchain acquisition, not this repository's code.
+What those runs did establish:
 
-The one Windows component CI *can* check independently is the C++ bridge: it needs
-only the Windows SDK, which the runner image ships. That step runs before the Swift
-step and is the reason the job reports anything at all.
+- `pwsh` hides native-command stderr, which is why the early attempts looked like
+  silent failures. Capturing `2>&1` and printing the exit code is what exposed both
+  the real `cl.exe` errors and the bootstrapper's behaviour.
+- `\${env:ProgramFiles(x86)}` is required for that variable; `\$env:ProgramFiles(x86)`
+  parses as a property access and silently yields a literal path.
+- `cl.exe` needs the MSVC environment, and `vswhere` is the reliable way to find it
+  when `vcvars64.bat` does not survive into a later step.
 
 ## What a real next step looks like
 
