@@ -132,17 +132,28 @@ jobs:
           # then be installed quietly in sequence with no desktop session.
           $layout = Join-Path $env:RUNNER_TEMP 'swift-layout'
           New-Item -ItemType Directory -Force -Path $layout | Out-Null
-          $out = & $exe /layout $layout /quiet /norestart 2>&1
-          $code = $LASTEXITCODE
-          $out | ForEach-Object { Write-Host "  $_" }
-          Write-Host "layout exit: $code"
-          Get-ChildItem $layout | Select-Object -First 10 | ForEach-Object { Write-Host "  $($_.Name)" }
+          # Start-Process is the reliable way to run a bootstrapper: `& $exe` in pwsh
+          # returns an empty exit code when the process detaches.
+          $proc = Start-Process -FilePath $exe `
+            -ArgumentList '/layout', $layout, '/quiet', '/norestart' `
+            -Wait -PassThru -NoNewWindow
+          Write-Host "layout exit: $($proc.ExitCode)"
+          Get-ChildItem $layout -ErrorAction SilentlyContinue |
+            Select-Object -First 12 | ForEach-Object { Write-Host "  $($_.Name)" }
 
-          $msis = Get-ChildItem $layout -Filter '*.msi' -Recurse
-          if ($msis.Count -eq 0) { throw "no MSI in the layout" }
-          foreach ($msi in $msis) {
-            Write-Host "installing $($msi.Name)"
-            Start-Process msiexec.exe -ArgumentList "/i `"$($msi.FullName)`" /quiet /norestart" -Wait
+          $msis = Get-ChildItem $layout -Filter '*.msi' -Recurse -ErrorAction SilentlyContinue
+          if ($msis.Count -eq 0) {
+            # The layout may have failed; try a direct quiet install as a fallback.
+            Write-Host "no layout MSI; attempting a direct install"
+            $direct = Start-Process -FilePath $exe -ArgumentList '/quiet', '/norestart' `
+              -Wait -PassThru -NoNewWindow
+            Write-Host "direct exit: $($direct.ExitCode)"
+          } else {
+            foreach ($msi in $msis) {
+              Write-Host "installing $($msi.Name)"
+              Start-Process msiexec.exe `
+                -ArgumentList "/i `"$($msi.FullName)`" /quiet /norestart" -Wait
+            }
           }
 
           $swiftc = Get-ChildItem 'C:\Library' -Recurse -Filter 'swiftc.exe' -ErrorAction SilentlyContinue |

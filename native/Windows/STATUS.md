@@ -24,9 +24,18 @@ Design decisions are based on documented platform behaviour, not guesswork:
   WS_EX_TOOLWINDOW` gives per-pixel alpha, click-through, no focus, and no Alt-Tab
   entry.
 
+## What is now verified
+
+- **The C++ UI Automation bridge compiles.** CI runs `cl.exe` against
+  `uia_bridge.cpp` and it passes. Six real compiler errors were found and fixed
+  that way: nonexistent `UIA_PATTERN_ID` / `UIA_AUTOMATION_ELEMENT_ID` types,
+  `long*` vs `CONTROLTYPEID*`, `VARIANT_BOOL*` vs `BOOL*`, a missing parenthesis, and
+  a `std::min` with mismatched argument types. That is the COM half of the Windows
+  work, and it is real.
+
 ## What is unproven
 
-- **It has not been compiled.** Swift on Windows ships `WinSDK` for the C surface
+- **The Swift half has not been compiled.** Swift on Windows ships `WinSDK` for the C surface
   (`HWND`, `PostMessage`, GDI, DWM). UI Automation is COM and has no Swift binding
   there, so the COM work lives in `uia_bridge.cpp` behind four C functions. Every
   symbol in the Swift files is expected to exist; "expected" is not "verified".
