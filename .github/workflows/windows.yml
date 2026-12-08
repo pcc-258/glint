@@ -37,6 +37,10 @@ jobs:
       - name: Unpack the Swift toolchain
         shell: pwsh
         run: |
+          # Native commands must not abort the script before the exit code is read;
+          # pwsh's default error behaviour on Windows runners would do exactly that
+          # and hide the reason.
+          $ErrorActionPreference = 'Continue'
           # The Windows artifact ships as a self-extracting archive; unpacking avoids
           # the installer's silent-failure mode entirely.
           $version = '6.1'
