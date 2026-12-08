@@ -50,9 +50,23 @@ jobs:
           Invoke-WebRequest -Uri $artifact -OutFile $archive
           Write-Host "downloaded $([math]::Round((Get-Item $archive).Length / 1MB)) MB"
 
-          # The artifact is a 7z-style self-extractor; 7z ships on the runner image.
-          & 7z.exe x $archive "-o$target" -y | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw "unpack failed" }
+          # The artifact is a WiX burn bootstrapper, not a 7z archive. Running it with
+          # /layout extracts the MSIs beside it; /quiet then installs from those.
+          # Layout avoids the network path the plain installer took and failed on.
+          $layout = Join-Path $env:RUNNER_TEMP 'swift-layout'
+          New-Item -ItemType Directory -Force -Path $layout | Out-Null
+          & $archive /layout $layout /quiet /norestart
+          if ($LASTEXITCODE -ne 0) { throw "layout extraction failed ($LASTEXITCODE)" }
+          Write-Host "layout:"
+          Get-ChildItem $layout | Select-Object -First 10 | ForEach-Object { Write-Host "  $($_.Name)" }
+
+          # Install every extracted MSI quietly, in sequence.
+          $msis = Get-ChildItem $layout -Filter '*.msi' -Recurse
+          if ($msis.Count -eq 0) { throw "the layout produced no MSI packages" }
+          foreach ($msi in $msis) {
+            Write-Host "installing $($msi.Name)"
+            Start-Process -FilePath 'msiexec.exe' -ArgumentList "/i `"$($msi.FullName)`" /quiet /norestart" -Wait
+          }
 
           $swiftc = Get-ChildItem $target -Recurse -Filter 'swiftc.exe' |
             Select-Object -First 1
