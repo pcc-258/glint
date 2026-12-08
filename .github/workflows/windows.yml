@@ -1,12 +1,16 @@
 name: Windows compile
 
-# Windows is not a supported target yet, but the platform implementation must at
-# least keep compiling: this job is the only feedback loop for a machine nobody on
-# the project owns. It verifies the Swift toolchain accepts the files and that the
-# WinSDK symbols they call actually exist.
+# Windows is not a supported target yet, but the platform implementation must keep
+# compiling: this job is the only feedback loop available for a machine nobody on
+# the project owns.
 #
-# It deliberately does NOT claim the behaviour works. Real verification needs an
-# interactive Windows session, which is still outstanding.
+# It deliberately does NOT verify behaviour. Driving real windows needs an
+# interactive Windows session, which is still outstanding; the README says so.
+#
+# The Swift toolchain is installed by fetching the official installer directly
+# rather than through a marketplace action. The action resolved a release asset
+# that 404'd on three consecutive runs, and a URL this repository controls is a
+# shorter feedback loop than someone else's version metadata.
 
 on:
   push:
@@ -22,40 +26,61 @@ on:
 
 jobs:
   compile:
-    name: Compile Windows platform (${{ matrix.arch }})
+    name: Compile Windows platform
     runs-on: windows-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x64
-            swiftArch: x86_64
-
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Swift on Windows
-        # Let the action pick its default release: every explicit tag tried so far
-        # resolved to an asset URL that 404s. The default is the action's own
-        # supported combination.
-        uses: compnerd/gha-setup-swift@main
-        with:
-          swift-version: '6.1'
-          swift-build: '6.1-RELEASE'
-
-      - name: Show toolchain
-        run: swift --version
-
-      - name: Typecheck the platform contract and Windows implementation
+      - name: Install the Swift toolchain
+        shell: pwsh
         run: |
-          swiftc -typecheck ^
-            native/Contract/PlatformContract.swift ^
-            native/Windows/WindowsPlatform.swift ^
-            native/Windows/UIAutomation.swift ^
-            native/Windows/Capture.swift ^
-            native/Windows/Overlay.swift
+          # The 6.1 release ships a Windows installer with WinSDK. The URL layout is
+          # fixed on swift.org, so this is stable in a way the action's metadata was
+          # not.
+          $version = '6.1'
+          $url = "https://download.swift.org/swift-$version-release/windows10/swift-$version-RELEASE/swift-$version-RELEASE-windows10.exe"
+          Write-Host "download: $url"
+          $installer = Join-Path $env:RUNNER_TEMP 'swift.exe'
+          Invoke-WebRequest -Uri $url -OutFile $installer
+          Write-Host "downloaded $((Get-Item $installer).Length / 1MB) MB"
+          # /quiet installs the toolchain plus the required Visual Studio components.
+          Start-Process -FilePath $installer -ArgumentList '/quiet' -Wait
+          $toolchains = Get-ChildItem 'C:\Library\Developer\Toolchains' -Directory |
+            Select-Object -First 1
+          if ($null -eq $toolchains) { throw "no Swift toolchain installed" }
+          $swiftBin = Join-Path $toolchains.FullName 'usr\bin'
+          "SWIFT_BIN=$swiftBin" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Write-Host "toolchain: $swiftBin"
 
-      - name: Fail if the Windows sources reference undefined symbols
-        # swiftc already rejects them; this step exists to state the intent so a
-        # future loosening of the compile step cannot hide the problem.
-        run: echo "typecheck passed"
+      - name: Path check
+        shell: pwsh
+        run: |
+          $compiler = Join-Path $env:SWIFT_BIN 'swiftc.exe'
+          if (-not (Test-Path $compiler)) { throw "swiftc not found under $env:SWIFT_BIN" }
+          & $compiler --version
+
+      - name: Typecheck the contract and the Windows implementation
+        shell: pwsh
+        run: |
+          $compiler = Join-Path $env:SWIFT_BIN 'swiftc.exe'
+          & $compiler -typecheck `
+            native/Contract/PlatformContract.swift `
+            native/Contract/PlatformError.swift `
+            native/Windows/WindowsPlatform.swift `
+            native/Windows/UIAutomation.swift `
+            native/Windows/Capture.swift `
+            native/Windows/Overlay.swift `
+            native/Windows/PNGEncoding.swift
+          if ($LASTEXITCODE -ne 0) { throw "typecheck failed" }
+
+      - name: Compile the UI Automation bridge
+        shell: pwsh
+        run: |
+          # The bridge is C++ because UI Automation is COM and Swift has no bound
+          # interfaces for it. cl.exe resolves the Windows SDK from the runner image.
+          & cl.exe /nologo /std:c++17 /EHsc /W3 /c `
+            /I native/Windows `
+            /Fo:"$env:RUNNER_TEMP/uia_bridge.obj" `
+            native/Windows/uia_bridge.cpp
+          if ($LASTEXITCODE -ne 0) { throw "bridge compile failed" }
+          Write-Host "bridge compiled"
