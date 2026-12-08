@@ -40,6 +40,41 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Activate the MSVC environment
+        shell: pwsh
+        run: |
+          # swiftc.exe links against the MSVC runtime and needs INCLUDE/LIB/PATH from
+          # Visual Studio. Without this it fails to start and prints nothing, which is
+          # exactly what earlier runs showed. vswhere ships on the runner image.
+          $vswhere = "$env:ProgramFiles(x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path $vswhere)) { Write-Host "::warning::vswhere not found"; exit 0 }
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { Write-Host "::warning::no MSVC toolset found"; exit 0 }
+          $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          Write-Host "using $vcvars"
+          # vcvars is a batch file, so its environment is captured by running cmd and
+          # emitting the resulting vars.
+          cmd /c "`"$vcvars`" && set" | ForEach-Object {
+            if ($_ -match '^([^=]+)=([^=]+)$') {
+              "$($matches[1])=$($matches[2])" | Out-File -FilePath $env:GITHUB_ENV -Append
+            }
+          }
+          Write-Host "MSVC environment exported"
+
+      - name: Compile the UI Automation bridge
+        shell: pwsh
+        run: |
+          # The bridge does not need Swift: it only needs the Windows SDK, which the
+          # runner image already has. So this step runs even when the Swift toolchain
+          # is unavailable, and it is the one part of Windows that CI can verify today.
+          # (It is C++ because UI Automation is COM and Swift has no bound interfaces.)
+          & cl.exe /nologo /std:c++17 /EHsc /W3 /c `
+            /I native/Windows `
+            /Fo:"$env:RUNNER_TEMP/uia_bridge.obj" `
+            native/Windows/uia_bridge.cpp
+          if ($LASTEXITCODE -ne 0) { throw "bridge compile failed" }
+          Write-Host "bridge compiled"
+
       - name: Install the Swift toolchain
         shell: pwsh
         run: |
@@ -92,27 +127,6 @@ jobs:
           "SWIFT_BIN=$swiftBin" | Out-File -FilePath $env:GITHUB_ENV -Append
           Write-Host "toolchain: $swiftBin"
 
-      - name: Activate the MSVC environment
-        shell: pwsh
-        run: |
-          # swiftc.exe links against the MSVC runtime and needs INCLUDE/LIB/PATH from
-          # Visual Studio. Without this it fails to start and prints nothing, which is
-          # exactly what earlier runs showed. vswhere ships on the runner image.
-          $vswhere = "$env:ProgramFiles(x86)\Microsoft Visual Studio\Installer\vswhere.exe"
-          if (-not (Test-Path $vswhere)) { Write-Host "::warning::vswhere not found"; exit 0 }
-          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-          if (-not $vs) { Write-Host "::warning::no MSVC toolset found"; exit 0 }
-          $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
-          Write-Host "using $vcvars"
-          # vcvars is a batch file, so its environment is captured by running cmd and
-          # emitting the resulting vars.
-          cmd /c "`"$vcvars`" && set" | ForEach-Object {
-            if ($_ -match '^([^=]+)=([^=]+)$') {
-              "$($matches[1])=$($matches[2])" | Out-File -FilePath $env:GITHUB_ENV -Append
-            }
-          }
-          Write-Host "MSVC environment exported"
-
       - name: Show the toolchain
         shell: pwsh
         run: |
@@ -147,16 +161,3 @@ jobs:
             native/Windows/PNGEncoding.swift
           if ($LASTEXITCODE -ne 0) { throw "typecheck failed" }
 
-      - name: Compile the UI Automation bridge
-        shell: pwsh
-        run: |
-          # The bridge does not need Swift: it only needs the Windows SDK, which the
-          # runner image already has. So this step runs even when the Swift toolchain
-          # is unavailable, and it is the one part of Windows that CI can verify today.
-          # (It is C++ because UI Automation is COM and Swift has no bound interfaces.)
-          & cl.exe /nologo /std:c++17 /EHsc /W3 /c `
-            /I native/Windows `
-            /Fo:"$env:RUNNER_TEMP/uia_bridge.obj" `
-            native/Windows/uia_bridge.cpp
-          if ($LASTEXITCODE -ne 0) { throw "bridge compile failed" }
-          Write-Host "bridge compiled"
