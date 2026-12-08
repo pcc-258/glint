@@ -1,0 +1,12 @@
+# dsh-computer-use bundle patch
+#
+# Mounts the computer-use plugin into the DSH tree. Every knob lives here so
+# switching behaviour never requires editing source.
+#
+#   helperPath               absolute path to dsh-computer-use-helper. Omit to use
+#                            the bundle built by scripts/build-native.sh.
+#   maxAgentPresets          reserved for future preset gating.
+- insert:
+    - id: computer-use
+      name: '@local/dsh-computer-use'
+      config: {}

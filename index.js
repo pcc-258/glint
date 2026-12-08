@@ -1,0 +1,343 @@
+/**
+ * DSH Computer Use (macOS)
+ *
+ * Codex-style computer use for DSH: the agent sees windows through the
+ * accessibility tree and per-window screenshots, and acts through
+ * CGEventPostToPid so the user's real pointer and focus are never touched.
+ * The agent draws its own click-through virtual cursor over everything.
+ *
+ * @module @local/dsh-computer-use
+ */
+import { mkdir, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { HelperClient, HelperError } from './lib/helper-client.js'
+import { helperReady, helperMissingMessage, resolveHelperPath } from './lib/resolve-helper.js'
+import { tools } from './lib/tool-schemas.js'
+import { accessTools } from './lib/scope-schemas.js'
+import { cursorThemeTools } from './lib/cursor-schemas.js'
+import { toJsonSchema } from './lib/schema-adapter.js'
+
+export const name = 'dsh-computer-use'
+export const inject = ['tools', 'systemPrompt']
+
+const PLATFORM_GUIDANCE = `## Computer use (macOS, background-first)
+
+You can operate any macOS application window. Two rules make this safe and
+pleasant, and they are not optional:
+
+1. **Deliver input to a specific window, never to "the screen".** Every action
+   tool requires a \`window_id\`. Input is posted straight to the owning process
+   with \`CGEventPostToPid\`, so the user's physical pointer does not move, their
+   foreground app keeps focus, and their typing is not disturbed. You have your
+   own **virtual cursor** overlay that shows where you are acting.
+2. **Do not steal focus unless nothing else works.** \`glint_activate\`
+   exists as a last resort for apps that ignore background input. Try
+   \`glint_perform_action\` on an element first, then a background click,
+   and only then consider activating and explain why.
+
+### Loop
+\`glint_list_apps\` → \`glint_list_windows\` → \`glint_snapshot\`
+(and/or \`glint_screenshot\`) → act → **observe again**.
+
+### Scope first
+Before operating, narrow the surface with \`glint_scope\`. Set
+\`action:"window"\` with one \`window_id\`, or \`action:"app"\` with an app name;
+\`action:"clear"\` widens it again. A scope is enforced natively - anything
+outside it fails with \`OUT_OF_SCOPE\` - and it is what keeps your screenshots and
+accessibility trees small and your attention on the right window.
+
+### Access is granted by the user, per app
+The first time you touch an app, the user sees an approval dialog naming that
+application, and a small "正在被智能体操作" badge appears at the top-left of the
+window you are working on. If the user declines, the tool fails with
+\`APP_NOT_AUTHORIZED\`: stop, tell them, and do not retry. \`glint_access\`
+lists and revokes grants.
+
+### Address controls, not pixels
+Prefer \`element_token\` from a snapshot: it is resolution-independent, works on
+background windows, and does not depend on the window being visible.
+Use screenshot pixels when the tree is empty or misleading (Electron apps,
+canvas surfaces, games). Pixel coordinates are always **screenshot pixels of the
+window you screenshotted**, origin top-left; the screenshot response tells you
+the exact pixel size, so take a fresh screenshot after any resize.
+
+### Reliability notes
+- Snapshots expire: a new snapshot of the same window invalidates the old
+  tokens. Re-read instead of reusing tokens across steps.
+- Background clicks can be ignored by some apps even when the event is
+  delivered. Verify the effect you expected (changed selection, new value, new
+  window) and only then continue.
+- \`glint_type_text\` with an \`element_token\` inserts through the
+  accessibility API and is instant and unicode-safe. Without a token it types
+  synthesized unicode key events. For shortcuts use \`glint_press_key\`.
+- Screenshots need Screen Recording; all input needs Accessibility. Check with
+  \`glint_permissions\` and pass \`request: true\` if something is missing.
+
+### First-run checklist
+If a tool reports \`PERMISSION_REQUIRED\`, call \`glint_permissions\` with
+\`request: true\`, tell the user which System Settings pane to confirm, and retry
+once they confirm. Never claim success for an action you did not observe.`
+
+/** Normalise helper failures into actionable tool errors. */
+function fail(error, hint) {
+  if (error instanceof HelperError) {
+    const suffix = hint ? `\n${hint}` : ''
+    if (error.code === 'HELPER_MISSING') return new Error(helperMissingMessage() + suffix)
+    if (error.code === 'PERMISSION_REQUIRED') {
+      return new Error(`${error.message}\nCall glint_permissions with request:true to open the macOS prompts.${suffix}`)
+    }
+    if (error.code === 'NOT_FOUND') {
+      return new Error(`${error.message}\nCall glint_list_windows and glint_snapshot again — ids and tokens do not survive window or snapshot changes.${suffix}`)
+    }
+    return new Error(error.message + suffix)
+  }
+  return error instanceof Error ? error : new Error(String(error))
+}
+
+const objectOutput = {
+  schema: { type: 'object', additionalProperties: true },
+  render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+}
+
+export async function apply(ctx, config = {}) {
+  if (process.platform !== 'darwin') {
+    throw new Error('dsh-computer-use currently supports macOS only')
+  }
+  const helperPath = config.helperPath ?? process.env.DSH_CU_HELPER_PATH ?? resolveHelperPath()
+  if (!helperPath || !helperReady()) throw new Error(helperMissingMessage())
+
+  const client = new HelperClient({ helperPath })
+  const call = (method, params, exec) => client.call(method, params, {
+    signal: exec?.signal,
+    timeoutMs: method === 'screenshot' || method === 'zoom' ? 45_000 : undefined,
+  }).catch((error) => { throw fail(error) })
+
+  // Start the helper eagerly so the virtual cursor appears before the first tool
+  // call and TCC grants are attributed early.
+  const startup = client.ensureStarted().catch((error) => { throw fail(error) })
+  ctx.effect(() => () => { void client.close() }, 'dsh-computer-use.helper')
+
+  // ---- Image tools -------------------------------------------------------------
+  //
+  // An image can leave the helper two ways: as a durable attachment (what the
+  // model sees), or as a file on disk (useful in a CLI, a script, or any
+  // deployment without an attachment store). Attachments are preferred; the file
+  // path is both the fallback and an always-present audit trail.
+  const attachments = () => ctx.get('attachments')
+  const screenshotDir = () => config.screenshotDir ?? join(tmpdir(), 'dsh-computer-use')
+
+  async function imageTool(args, exec, method) {
+    const params = method === 'screenshot'
+      ? pick(args, ['window_id', 'max_dimension'])
+      : pick(args, ['window_id', 'x1', 'y1', 'x2', 'y2'])
+    const result = await call(method, params, exec)
+    const data = result.data
+    delete result.data
+    const bytes = Buffer.from(data, 'base64')
+
+    // Always write the file: it is cheap, it survives a reload, and it lets the
+    // model re-read a screenshot it already took without asking again.
+    const dir = screenshotDir()
+    await mkdir(dir, { recursive: true })
+    const stamp = new Date().toISOString().replace(/[:.]/gu, '-').replace('T', '_').replace('Z', '')
+    const file = join(dir, `${method}-${result.window_id ?? 'display'}-${stamp}.png`)
+    await writeFile(file, bytes)
+
+    const store = attachments()
+    if (store) {
+      const ref = await store.saveImage({ data: bytes, mediaType: 'image/png', name: file.split('/').pop() })
+      return { ...result, file, attachment: ref }
+    }
+    return { ...result, file }
+  }
+
+  const imageOutput = {
+    schema: { type: 'object', additionalProperties: true },
+    render: (_args, value) => {
+      const { attachment, ...metadata } = value
+      const text = [{ type: 'text', text: JSON.stringify(metadata) }]
+      return attachment ? [...text, { type: 'image', attachment }] : text
+    },
+    presentationMeta: (_args, value) => {
+      const { attachment, ...metadata } = value
+      return metadata
+    },
+  }
+
+  // ---- Handler table ---------------------------------------------------------
+  const handlers = {
+    async glint_permissions(args, exec) {
+      if (args.request) {
+        const result = await call('request_permissions', { which: 'all' }, exec)
+        return {
+          ...result,
+          note: 'If a switch was off, enable "DSH Computer Use" in the matching System Settings pane, then call glint_permissions again to confirm.',
+        }
+      }
+      const permissions = await call('permissions', {}, exec)
+      const result = {
+        ...permissions,
+        ready: Boolean(permissions.accessibility && permissions.screen_recording),
+      }
+      if (!permissions.accessibility) {
+        result.note = 'Accessibility is off: input cannot be delivered. Call with request:true.'
+      }
+      return result
+    },
+    async glint_list_apps(args, exec) {
+      return call('list_apps', pick(args, ['query', 'running_only']), exec)
+    },
+    async glint_list_windows(args, exec) {
+      return call('list_windows', pick(args, ['pid', 'query', 'on_screen_only']), exec)
+    },
+    async glint_snapshot(args, exec) {
+      return call('snapshot', pick(args, [
+        'window_id', 'max_elements', 'max_depth', 'query', 'tree_format',
+      ]), exec)
+    },
+    async glint_click(args, exec) {
+      return call('click', pick(args, [
+        'window_id', 'element_token', 'x', 'y', 'relative', 'window_points',
+        'button', 'count', 'modifiers', 'animate', 'move_duration_ms',
+      ]), exec)
+    },
+    async glint_double_click(args, exec) {
+      return call('double_click', pick(args, [
+        'window_id', 'element_token', 'x', 'y', 'relative', 'window_points', 'modifiers',
+      ]), exec)
+    },
+    async glint_right_click(args, exec) {
+      return call('right_click', pick(args, [
+        'window_id', 'element_token', 'x', 'y', 'relative', 'window_points', 'modifiers',
+      ]), exec)
+    },
+    async glint_mouse_move(args, exec) {
+      return call('mouse_move', pick(args, [
+        'window_id', 'element_token', 'x', 'y', 'relative', 'window_points', 'move_duration_ms',
+      ]), exec)
+    },
+    async glint_drag(args, exec) {
+      return call('drag', pick(args, [
+        'window_id', 'from_element_token', 'from_x', 'from_y',
+        'to_element_token', 'to_x', 'to_y', 'relative', 'window_points',
+        'duration_ms', 'modifiers',
+      ]), exec)
+    },
+    async glint_scroll(args, exec) {
+      return call('scroll', pick(args, [
+        'window_id', 'element_token', 'x', 'y', 'relative', 'window_points',
+        'direction', 'amount', 'dx', 'dy', 'pixels_per_line', 'modifiers',
+      ]), exec)
+    },
+    async glint_type_text(args, exec) {
+      return call('type_text', pick(args, [
+        'window_id', 'text', 'element_token', 'x', 'y', 'interval_ms',
+      ]), exec)
+    },
+    async glint_press_key(args, exec) {
+      const params = pick(args, ['window_id', 'key', 'modifiers'])
+      const repeats = Math.max(1, Math.min(50, args.repeats ?? 1))
+      let last
+      for (let i = 0; i < repeats; i += 1) last = await call('press_key', params, exec)
+      return repeats > 1 ? { ...last, repeats } : last
+    },
+    async glint_hold_key(args, exec) {
+      return call('hold_key', pick(args, ['window_id', 'key', 'down']), exec)
+    },
+    async glint_perform_action(args, exec) {
+      return call('perform_action', pick(args, ['element_token', 'action', 'window_id']), exec)
+    },
+    async glint_set_value(args, exec) {
+      return call('set_value', pick(args, ['element_token', 'value']), exec)
+    },
+    async glint_launch_app(args, exec) {
+      return call('launch_app', pick(args, ['app', 'activate']), exec)
+    },
+    async glint_activate(args, exec) {
+      return call('activate', pick(args, ['pid']), exec)
+    },
+    async glint_raise_window(args, exec) {
+      return call('raise_window', pick(args, ['window_id']), exec)
+    },
+    async glint_cursor(args, exec) {
+      if (args.enabled === undefined) return call('cursor_state', {}, exec)
+      return call('cursor_set_enabled', { enabled: args.enabled }, exec)
+    },
+    async glint_scope(args, exec) {
+      const action = String(args.action ?? 'status').toLowerCase()
+      if (action === 'status') return call('scope_status', {}, exec)
+      if (action === 'clear') return call('scope', { action: 'clear' }, exec)
+      if (action === 'app') return call('scope', { action: 'app', app: args.app }, exec)
+      return call('scope', { action: 'window', window_id: args.window_id }, exec)
+    },
+    async glint_access(args, exec) {
+      const action = String(args.action ?? 'list').toLowerCase()
+      if (action === 'list') return call('scope_status', {}, exec)
+      if (action === 'revoke') return call('access_revoke', { app: args.app }, exec)
+      return call('access_grant', { app: args.app }, exec)
+    },
+    async glint_cursor_theme(args, exec) {
+      return call('cursor_theme', pick(args, [
+        'theme', 'image_path', 'scale', 'open_picker', 'action',
+      ]), exec)
+    },
+  }
+
+  const imageHandlers = {
+    async glint_screenshot(args, exec) {
+      return imageTool(args, exec, 'screenshot')
+    },
+    async glint_zoom(args, exec) {
+      return imageTool(args, exec, 'zoom')
+    },
+  }
+
+  // ---- Registration ---------------------------------------------------------
+  for (const schema of [...tools, ...accessTools, ...cursorThemeTools]) {
+    const isImage = schema.name === 'glint_screenshot' || schema.name === 'glint_zoom'
+    const definition = {
+      name: schema.name,
+      description: schema.description,
+      parameters: toJsonSchema(schema.parameters),
+      output: isImage ? imageOutput : objectOutput,
+      async execute(args, exec) {
+        await startup
+        const handler = isImage ? imageHandlers[schema.name] : handlers[schema.name]
+        if (!handler) throw new Error(`no handler for ${schema.name}`)
+        return handler(args ?? {}, exec)
+      },
+    }
+    ctx.effect(() => ctx.tools.register(definition), `dsh-computer-use.${schema.name}`)
+  }
+
+  // ---- Prompt guidance ------------------------------------------------------
+  ctx.effect(() => ctx.systemPrompt.section({
+    name: 'dsh-computer-use:guidance',
+    order: 300,
+    text: PLATFORM_GUIDANCE,
+  }), 'dsh-computer-use.guidance')
+
+  // ---- Live status for the client -------------------------------------------
+  const projections = ctx.get('sessionProjections')
+  if (projections?.register) {
+    const anySchema = { parse: (value) => value }
+    ctx.effect(() => projections.register({
+      key: 'computerUse',
+      stateVersion: 1,
+      stateSchema: anySchema,
+      init: () => ({ platform: 'macos', backgroundInput: true, virtualCursor: true }),
+      apply: (state) => state,
+      wire: { viewSchema: anySchema, view: (state) => state },
+    }, 'dsh-computer-use projection'), 'dsh-computer-use.projection')
+  }
+}
+
+/** Keep only declared argument keys so undefined values never reach the native layer. */
+function pick(args, keys) {
+  const out = {}
+  for (const key of keys) {
+    if (args[key] !== undefined && args[key] !== null) out[key] = args[key]
+  }
+  return out
+}
