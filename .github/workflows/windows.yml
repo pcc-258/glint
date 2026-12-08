@@ -75,6 +75,7 @@ jobs:
           }
           $swiftBin = Split-Path -Parent $swiftc.FullName
           $swiftBin | Out-File -FilePath $env:GITHUB_PATH -Append
+          "SWIFT_BIN=$swiftBin" | Out-File -FilePath $env:GITHUB_ENV -Append
           Write-Host "toolchain: $swiftBin"
 
       - name: Activate the MSVC environment
@@ -107,7 +108,12 @@ jobs:
           }
           # Capture stdout and stderr together: swiftc's startup failure prints to
           # stderr only, and pwsh otherwise shows the throw site instead of the cause.
-          $output = & swiftc --version 2>&1
+          # Resolve the compiler by its full path: GITHUB_PATH only affects later
+          # steps, so `swiftc` on PATH is not reliable here.
+          $compiler = Join-Path $env:SWIFT_BIN 'swiftc.exe'
+          Write-Host "compiler: $compiler"
+          if (-not (Test-Path $compiler)) { throw "swiftc.exe missing at $compiler" }
+          $output = & $compiler --version 2>&1
           $code = $LASTEXITCODE
           $output | ForEach-Object { Write-Host "  $_" }
           if ($code -ne 0) { throw "swiftc failed with exit code $code" }
@@ -116,7 +122,8 @@ jobs:
         shell: pwsh
         run: |
           if ($env:SKIP_TOOLCHAIN -eq '1') { exit 0 }
-          swiftc -typecheck `
+          $compiler = Join-Path $env:SWIFT_BIN 'swiftc.exe'
+          & $compiler -typecheck `
             native/Contract/PlatformContract.swift `
             native/Contract/PlatformError.swift `
             native/Windows/WindowsPlatform.swift `
