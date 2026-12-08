@@ -23,7 +23,10 @@ const pluginRoot = resolve(new URL('..', import.meta.url).pathname)
 const profileName = argv.includes('--profile')
   ? argv[argv.indexOf('--profile') + 1]
   : 'desktop'
-const profileDir = join(homedir(), '.dsh', 'profiles', profileName)
+// DSH_HOME must win over $HOME: the installer supports installing into a custom
+// DSH home, and silently writing to ~/.dsh would edit the wrong profile.
+const dshHome = process.env.DSH_HOME || join(homedir(), '.dsh')
+const profileDir = join(dshHome, 'profiles', profileName)
 const packagePath = join(profileDir, 'package.json')
 
 if (!existsSync(packagePath)) {

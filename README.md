@@ -50,14 +50,47 @@ tokens and is harder to distract.
 
 ## Install
 
+One line. It clones the plugin, downloads a pre-signed helper, registers it in
+your DSH profile, and opens the permission panes:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/pcc-258/glint/main/install.sh | bash
+```
+
+Requirements: macOS 14+, Node 20+, and DeepSeek Harness already installed. **No
+Xcode and no compiler needed** — the installer fetches a ready helper from the
+release.
+
+<details>
+<summary>Other ways to install</summary>
+
+From a checkout:
+
 ```bash
 git clone https://github.com/pcc-258/glint.git
 cd glint
-
-npm run build:native      # compiles Swift, signs, installs to /Applications/Glint.app
-npm run install-profile   # mount into your DSH profile
-npm run permissions       # open the two System Settings panes
+npm run setup        # helper + profile + permissions, in one step
 ```
+
+Registering with DSH's own command (the plugin manager path):
+
+```bash
+dsh plugin --profile desktop add git+https://github.com/pcc-258/glint.git
+```
+
+That installs the package, but the native helper still has to exist, so follow it
+with:
+
+```bash
+node ~/.dsh/local-plugins/glint/scripts/install-helper.mjs
+```
+
+Uninstall:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/pcc-258/glint/main/install.sh | bash -s -- --uninstall
+```
+</details>
 
 In **System Settings › Privacy & Security**, enable **Glint** under:
 

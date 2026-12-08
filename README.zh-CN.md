@@ -46,14 +46,44 @@ Glint 走另一条路：
 
 ## 安装
 
+一行命令。它会拉取插件、下载已签名的 helper、注册进你的 DSH profile、并打开权限面板：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/pcc-258/glint/main/install.sh | bash
+```
+
+需要 macOS 14+、Node 20+、以及已安装的 DeepSeek Harness。**不需要 Xcode，不需要编译器**
+—— 安装脚本直接从 release 下载现成的 helper。
+
+<details>
+<summary>其他安装方式</summary>
+
+从源码目录：
+
 ```bash
 git clone https://github.com/pcc-258/glint.git
 cd glint
-
-npm run build:native      # 编译 Swift、签名、装到 /Applications/Glint.app
-npm run install-profile   # 挂进你的 DSH profile
-npm run permissions       # 打开两个系统设置面板
+npm run setup        # helper + profile + 权限，一步到位
 ```
+
+用 DSH 自己的插件命令：
+
+```bash
+dsh plugin --profile desktop add git+https://github.com/pcc-258/glint.git
+```
+
+这只装包，原生 helper 仍需存在，接着跑：
+
+```bash
+node ~/.dsh/local-plugins/glint/scripts/install-helper.mjs
+```
+
+卸载：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/pcc-258/glint/main/install.sh | bash -s -- --uninstall
+```
+</details>
 
 在「系统设置 › 隐私与安全性」里给 **Glint** 打开：
 
