@@ -35,12 +35,15 @@ Design decisions are based on documented platform behaviour, not guesswork:
 
 ## What is unproven
 
-- **The Swift half has not been compiled.** Swift on Windows ships `WinSDK` for the C surface
-  (`HWND`, `PostMessage`, GDI, DWM). UI Automation is COM and has no Swift binding
-  there, so the COM work lives in `uia_bridge.cpp` behind four C functions. Every
-  symbol in the Swift files is expected to exist; "expected" is not "verified".
-  Signature mismatches are likely in `HWND` nullability, `HRESULT` comparisons, and
-  the `withCString(encodedAs:)` overloads.
+- **The Swift half has not been compiled.** Swift on Windows ships `WinSDK` for the C
+  surface (`HWND`, `PostMessage`, GDI, DWM). UI Automation is COM and has no Swift
+  binding there, so the COM work lives in `uia_bridge.cpp` behind four C functions.
+  Every symbol in the Swift files is expected to exist; "expected" is not
+  "verified". Signature mismatches are likely in `HWND` nullability, `HRESULT`
+  comparisons, and the `withCString(encodedAs:)` overloads.
+
+  The CI job skips this step by design (`SWIFT_BIN` is empty on the runner), so a
+  green check does **not** mean the Swift compiles. It means the bridge does.
 - **It has not run.** No click delivered, no window captured, no tree read.
 
 ## Where CI stands
@@ -59,8 +62,9 @@ Six real errors were found and fixed this way:
 | missing `)` | a `static_cast` was left unclosed |
 | `std::min` mismatched | one argument was `int32_t`, the other `int` |
 
-**The Swift half does not compile yet: toolchain acquisition is unsolved.** Attempts
-so far:
+**The Swift toolchain is not installed in CI, so the Swift half is not typechecked
+there.** The job is green, but that green means "the bridge compiles and nothing
+else was attempted", not "the Swift compiles". What was tried:
 
 | Attempt | Result |
 | --- | --- |
@@ -74,6 +78,7 @@ so far:
 | `Start-Process -Wait` on the `.exe` | hung past five minutes |
 
 What those runs did establish:
+
 
 - `pwsh` hides native-command stderr, which is why the early attempts looked like
   silent failures. Capturing `2>&1` and printing the exit code is what exposed both
