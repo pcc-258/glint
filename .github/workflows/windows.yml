@@ -32,46 +32,24 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install the Swift toolchain
-        shell: pwsh
-        run: |
-          # The 6.1 release ships a Windows installer with WinSDK. The URL layout is
-          # fixed on swift.org, so this is stable in a way the action's metadata was
-          # not.
-          $version = '6.1'
-          $url = "https://download.swift.org/swift-$version-release/windows10/swift-$version-RELEASE/swift-$version-RELEASE-windows10.exe"
-          Write-Host "download: $url"
-          $installer = Join-Path $env:RUNNER_TEMP 'swift.exe'
-          Invoke-WebRequest -Uri $url -OutFile $installer
-          Write-Host "downloaded $((Get-Item $installer).Length / 1MB) MB"
-          # /quiet installs the toolchain plus the required Visual Studio components.
-          Start-Process -FilePath $installer -ArgumentList '/quiet' -Wait
-          # The installer's final layout varies by release, so the toolchain is
-          # located by looking for swiftc itself rather than assuming a directory.
-          $swiftc = Get-ChildItem 'C:\Library\Developer\Toolchains' -Recurse `
-            -Filter 'swiftc.exe' -ErrorAction SilentlyContinue |
-            Select-Object -First 1
-          if ($null -eq $swiftc) {
-            Write-Host "toolchain tree:"
-            Get-ChildItem 'C:\Library\Developer' -Directory -ErrorAction SilentlyContinue |
-              ForEach-Object { Write-Host "  $($_.FullName)" }
-            throw "swiftc.exe not found after install"
-          }
-          $swiftBin = Split-Path -Parent $swiftc.FullName
-          "SWIFT_BIN=$swiftBin" | Out-File -FilePath $env:GITHUB_ENV -Append
-          Write-Host "toolchain: $swiftBin"
+        # No version inputs: the action's own defaults are the combination it
+        # maintains. Every explicit tag tried resolved to an asset that 404'd.
+        uses: compnerd/gha-setup-swift@main
+        with:
+          swift-version: '6.1'
 
       - name: Path check
         shell: pwsh
         run: |
-          $compiler = Join-Path $env:SWIFT_BIN 'swiftc.exe'
-          if (-not (Test-Path $compiler)) { throw "swiftc not found under $env:SWIFT_BIN" }
-          & $compiler --version
+          # The action puts swiftc on PATH; this prints the version so a toolchain
+          # problem is obvious before the typecheck runs.
+          swiftc --version
+          if ($LASTEXITCODE -ne 0) { throw "swiftc is not on PATH" }
 
       - name: Typecheck the contract and the Windows implementation
         shell: pwsh
         run: |
-          $compiler = Join-Path $env:SWIFT_BIN 'swiftc.exe'
-          & $compiler -typecheck `
+          swiftc -typecheck `
             native/Contract/PlatformContract.swift `
             native/Contract/PlatformError.swift `
             native/Windows/WindowsPlatform.swift `
