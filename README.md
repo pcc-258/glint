@@ -260,7 +260,7 @@ reload, so the pointer does not blink out between turns.
 | --- | --- |
 | macOS | Complete and verified: install, capture, accessibility, background input, overlay, tiers, scopes |
 | Windows | Implemented, **not verified** — has not compiled or run. See [native/Windows/STATUS.md](native/Windows/STATUS.md) |
-| Linux | Not implemented. X11 has no per-window input injection, so only XTEST exists and it necessarily moves the real pointer, which contradicts this project's core constraint |
+| Linux | **Out of scope, by decision.** X11 has no per-window input injection: only XTEST exists, and it necessarily moves the real pointer, which contradicts this project's core constraint. There is no version of Linux support that satisfies it |
 
 The native layer is split into `Contract/` (shared protocols), `Sources/` (macOS,
 gated by `#if os(macOS)`), and `Windows/` (gated by `#if os(Windows)`), so one

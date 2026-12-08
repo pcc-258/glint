@@ -12,8 +12,8 @@ Design decisions are based on documented platform behaviour, not guesswork:
   the target window's own procedure. Windows dispatches it without consulting global
   input state, so the physical pointer does not move and the foreground window does
   not change. `SendInput` is never called; a comment at each call site says why.
-  This is a real structural advantage over Linux, where only XTEST exists and it
-  necessarily moves the real pointer.
+  This is why Windows can honour the constraint at all. X11 has no equivalent —
+  only XTEST, which moves the real pointer — which is why Linux is out of scope.
 - **Accessibility.** UI Automation exposes a tree of roles, names, values, settable
   patterns and bounding rectangles, which maps onto the contract's `ElementRef`
   almost one-to-one.

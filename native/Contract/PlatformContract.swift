@@ -3,8 +3,8 @@ import Foundation
 /// The platform contract.
 ///
 /// Every operation in `Operations.swift` is written against these protocols, never
-/// against a platform API. Adding Linux or Windows therefore means implementing
-/// eight small protocols, not rewriting the action layer.
+/// against a platform API. Adding a platform therefore means implementing eight
+/// small protocols, not rewriting the action layer.
 ///
 /// The contract exists because the action layer is where all the difficult
 /// behaviour lives — token expiry, scope checks, approval gating, coordinate
@@ -210,7 +210,8 @@ struct CUAPlatform {
     let approval: CUApprovalPrompter
     let permissions: CUPermissionProbe
     /// True when input can be delivered to a background window without moving
-    /// the system pointer. Linux X11 cannot, and says so honestly.
+    /// the system pointer. macOS and Windows can; a platform that cannot must
+    /// report false rather than pretend.
     let supportsBackgroundInput: Bool
     /// Explanation shown to the user when background input is unavailable.
     let backgroundInputCaveat: String?
