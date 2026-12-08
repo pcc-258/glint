@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-computer-use",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Glint \u2014 Codex-style computer use for DSH on macOS. Operates any app window in the background with its own click-through virtual cursor, never touching your real mouse or focus.",
   "type": "module",
   "main": "./index.js",
@@ -74,7 +74,7 @@
   "dsh": {
     "id": "dsh-computer-use",
     "name": "Glint",
-    "version": "0.3.0",
+    "version": "0.4.0",
     "permissions": "Accessibility, Screen Recording",
     "bundle": {
       "patch": "./cordis.patch.yml"
