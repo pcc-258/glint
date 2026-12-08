@@ -64,6 +64,9 @@ jobs:
       - name: Compile the UI Automation bridge
         shell: pwsh
         run: |
+          # Everything is wrapped so a failure reports a reason instead of the throw
+          # site. pwsh's native-command handling has hidden every cause so far.
+          try {
           # The bridge does not need Swift: it only needs the Windows SDK, which the
           # runner image already has. So this step runs even when the Swift toolchain
           # is unavailable, and it is the one part of Windows that CI can verify today.
@@ -91,6 +94,11 @@ jobs:
           $out | ForEach-Object { Write-Host "  $_" }
           if ($code -ne 0) { throw "bridge compile failed with exit code $code" }
           Write-Host "bridge compiled"
+          } catch {
+            Write-Host "::error::bridge step failed: $($_.Exception.Message)"
+            if ($out) { $out | ForEach-Object { Write-Host "OUT: $_" } }
+            throw
+          }
 
       - name: Install the Swift toolchain
         shell: pwsh
