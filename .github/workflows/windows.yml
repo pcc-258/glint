@@ -45,10 +45,18 @@ jobs:
           Write-Host "downloaded $((Get-Item $installer).Length / 1MB) MB"
           # /quiet installs the toolchain plus the required Visual Studio components.
           Start-Process -FilePath $installer -ArgumentList '/quiet' -Wait
-          $toolchains = Get-ChildItem 'C:\Library\Developer\Toolchains' -Directory |
+          # The installer's final layout varies by release, so the toolchain is
+          # located by looking for swiftc itself rather than assuming a directory.
+          $swiftc = Get-ChildItem 'C:\Library\Developer\Toolchains' -Recurse `
+            -Filter 'swiftc.exe' -ErrorAction SilentlyContinue |
             Select-Object -First 1
-          if ($null -eq $toolchains) { throw "no Swift toolchain installed" }
-          $swiftBin = Join-Path $toolchains.FullName 'usr\bin'
+          if ($null -eq $swiftc) {
+            Write-Host "toolchain tree:"
+            Get-ChildItem 'C:\Library\Developer' -Directory -ErrorAction SilentlyContinue |
+              ForEach-Object { Write-Host "  $($_.FullName)" }
+            throw "swiftc.exe not found after install"
+          }
+          $swiftBin = Split-Path -Parent $swiftc.FullName
           "SWIFT_BIN=$swiftBin" | Out-File -FilePath $env:GITHUB_ENV -Append
           Write-Host "toolchain: $swiftBin"
 
