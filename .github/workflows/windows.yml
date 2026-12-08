@@ -35,12 +35,13 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Swift on Windows
-        # The action resolves its own release metadata; pinning a tag is what broke
-        # the first run (the asset URL 404'd), not this repository.
+        # Let the action pick its default release: every explicit tag tried so far
+        # resolved to an asset URL that 404s. The default is the action's own
+        # supported combination.
         uses: compnerd/gha-setup-swift@main
         with:
-          branch: swift-6.1-release
-          tag: swift-6.1-RELEASE
+          swift-version: '6.1'
+          swift-build: '6.1-RELEASE'
 
       - name: Show toolchain
         run: swift --version
