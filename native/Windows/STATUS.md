@@ -42,8 +42,8 @@ Design decisions are based on documented platform behaviour, not guesswork:
   "verified". Signature mismatches are likely in `HWND` nullability, `HRESULT`
   comparisons, and the `withCString(encodedAs:)` overloads.
 
-  The CI job skips this step by design (`SWIFT_BIN` is empty on the runner), so a
-  green check does **not** mean the Swift compiles. It means the bridge does.
+  The CI job marks those two steps **skipped**, not passed, when no toolchain is
+  present. So a green check means exactly one thing: the C++ bridge compiled.
 - **It has not run.** No click delivered, no window captured, no tree read.
 
 ## Where CI stands
