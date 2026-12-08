@@ -801,6 +801,59 @@ fn hold_key(params: &Params) -> Result<Value, Error> {
 
 // ---- accessibility actions ---------------------------------------------------
 
+/// Pick the one application a query means, or `None` if it is ambiguous.
+///
+/// Split out from `resolve_app` so the tiers can be tested without a screen: this is
+/// pure logic over a list, and it is the part that decides which app an agent is
+/// allowed to drive.
+fn pick(apps: &[platform::AppInfo], needle: &str) -> Option<platform::AppInfo> {
+    // Tier 1: the whole bundle id or the whole name.
+    if let Some(exact) = apps.iter().find(|app| {
+        app.bundle_id.to_lowercase() == needle || app.name.to_lowercase() == needle
+    }) {
+        return Some(exact.clone());
+    }
+
+    // Tier 2: one whole bundle-id component (`finder` in `com.apple.finder`), or one
+    // whole word of the display name. A whole component is a much stronger signal
+    // than a substring, because it cannot also match a different app's *suffix*.
+    let is_component = |bundle_id: &str| {
+        bundle_id.to_lowercase().split('.').any(|component| component == needle)
+    };
+    let is_word = |name: &str| {
+        name.to_lowercase()
+            .split(|character: char| character.is_whitespace() || character.is_ascii_punctuation())
+            .any(|word| word == needle)
+    };
+    let strong: Vec<platform::AppInfo> = apps
+        .iter()
+        .filter(|app| is_component(&app.bundle_id) || is_word(&app.name))
+        .cloned()
+        .collect();
+    if strong.len() == 1 {
+        return Some(strong[0].clone());
+    }
+    if strong.len() > 1 {
+        // Two apps really do claim this name; guessing would scope the agent to the
+        // wrong application, so it is refused rather than approximated.
+        return None;
+    }
+
+    // Tier 3: a substring of either, accepted only when it is unambiguous.
+    let partial: Vec<platform::AppInfo> = apps
+        .iter()
+        .filter(|app| {
+            app.bundle_id.to_lowercase().contains(needle)
+                || app.name.to_lowercase().contains(needle)
+        })
+        .cloned()
+        .collect();
+    if partial.len() == 1 {
+        return Some(partial[0].clone());
+    }
+    None
+}
+
 /// Which snapshot, pid and window a token refers to.
 fn token_owner(token: &str) -> Option<(String, i32, i64)> {
     let (snapshot_id, _) = crate::snapshots::split_token(token)?;
@@ -1129,37 +1182,23 @@ fn scope_windows(params: &Params) -> Result<Value, Error> {
     }))
 }
 
-/// Resolve an app by bundle id, exact name, or a unique substring of either.
+/// Resolve an app by bundle id, name, or a shortening of either.
+///
+/// The tiers matter. `"finder"` matches `com.apple.finder` exactly as a bundle-id
+/// component, but it also appears *inside* `com.tencent.inputmethod.wetype.FinderSync`,
+/// so a plain substring test finds two apps and refuses as ambiguous — which is
+/// correct in principle and useless in practice for the most obvious query a user
+/// can type. A whole component of a bundle id, or a whole word of a name, is a much
+/// stronger signal than a substring, so it is tried first and the ambiguity check is
+/// only applied within the strongest tier that matched anything.
 fn resolve_app(query: &str) -> Result<platform::AppIdentity, Error> {
     let needle = query.to_lowercase();
-    let match_in = |apps: &[platform::AppInfo]| -> Option<platform::AppInfo> {
-        if let Some(exact) = apps.iter().find(|app| {
-            app.bundle_id.to_lowercase() == needle || app.name.to_lowercase() == needle
-        }) {
-            return Some(exact.clone());
-        }
-        let partial: Vec<platform::AppInfo> = apps
-            .iter()
-            .filter(|app| {
-                app.bundle_id.to_lowercase().contains(&needle)
-                    || app.name.to_lowercase().contains(&needle)
-            })
-            .cloned()
-            .collect();
-        // A prefix matching two apps is ambiguous; guessing would scope the agent to
-        // the wrong application, so it is refused instead.
-        if partial.len() == 1 {
-            return Some(partial[0].clone());
-        }
-        None
-    };
-
     let running = state().platform.running_apps();
-    if let Some(found) = match_in(&running) {
+    if let Some(found) = pick(&running, &needle) {
         return Ok(state().platform.identify(found.pid.unwrap_or(-1)));
     }
     let installed = state().platform.installed_apps();
-    if let Some(found) = match_in(&installed) {
+    if let Some(found) = pick(&installed, &needle) {
         // Not running yet: launch it in the background, then identify by pid.
         return state().platform.launch(&found.bundle_id, false);
     }
@@ -1205,6 +1244,57 @@ fn access_revoke_all() -> Result<Value, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::AppInfo;
+
+    fn app(bundle_id: &str, name: &str) -> AppInfo {
+        AppInfo {
+            bundle_id: bundle_id.into(),
+            name: name.into(),
+            path: String::new(),
+            running: true,
+            pid: Some(1),
+        }
+    }
+
+    /// The resolution tiers, exercised without a screen.
+    ///
+    /// `finder` is the case that motivated this: `com.apple.finder` matches exactly,
+    /// while `com.tencent.inputmethod.wetype.FinderSync` only matches as a substring,
+    /// so a flat search found two apps and refused the most obvious query there is.
+    #[test]
+    fn a_bundle_id_component_beats_a_substring() {
+        let apps = vec![
+            app("com.apple.finder", "访达"),
+            app("com.tencent.inputmethod.wetype.FinderSync", "微信输入法 FinderSync"),
+        ];
+        // Tier 1 exact, tier 2 whole component: both pick Finder only.
+        let chosen = pick(&apps, "finder").expect("finder");
+        assert_eq!(chosen.bundle_id, "com.apple.finder");
+        assert_eq!(pick(&apps, "com.apple.finder").unwrap().bundle_id, "com.apple.finder");
+        assert_eq!(pick(&apps, "访达").unwrap().bundle_id, "com.apple.finder");
+    }
+
+    #[test]
+    fn a_genuine_ambiguous_substring_is_refused() {
+        // Both bundle ids *contain* "photo" but neither has it as a component, so only
+        // the ambiguous substring tier matches, and it must refuse rather than guess.
+        let apps = vec![app("com.a.photolab", "Lab"), app("com.b.myphotos", "Archive")];
+        assert!(pick(&apps, "photo").is_none(), "ambiguous substring must be refused");
+    }
+
+    #[test]
+    fn a_whole_bundle_component_is_not_a_substring() {
+        // "one" is a component of `a.one` but not of `b.one.two`, so the stronger
+        // tier resolves it — and that is the difference between the two tests.
+        let apps = vec![app("a.one", "One"), app("b.one.two", "Two")];
+        assert_eq!(pick(&apps, "one").unwrap().bundle_id, "a.one");
+    }
+
+    #[test]
+    fn a_lone_substring_still_works() {
+        let apps = vec![app("com.apple.Safari", "Safari"), app("org.mozilla.Thunderbird", "Mail")];
+        assert_eq!(pick(&apps, "thunder").unwrap().bundle_id, "org.mozilla.Thunderbird");
+    }
 
     #[test]
     fn base64_matches_known_values() {

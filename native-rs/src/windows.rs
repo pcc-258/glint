@@ -21,29 +21,27 @@ use crate::platform::{
 };
 use crate::protocol::Error;
 
-use std::cell::RefCell;
-
-use windows::Win32::Foundation::{BOOL, HANDLE, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{BOOL, CloseHandle, HANDLE, HMODULE, HWND, LPARAM, RPC_E_CHANGED_MODE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, CreateCompatibleDC, CreateDIBSection,
-    DeleteDC, DeleteObject, GetDC, HDC, ReleaseDC, SelectObject, HGDIOBJ,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
+    DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
 };
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
     IUIAutomationValuePattern, UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId,
     UIA_HasKeyboardFocusPropertyId, UIA_InvokePatternId, UIA_IsEnabledPropertyId,
-    UIA_LocalizedControlTypePropertyId, UIA_NamePropertyId, UIA_ValuePatternId,
-    UIA_ValueValuePropertyId,
+    UIA_LocalizedControlTypePropertyId, UIA_NamePropertyId, UIA_PATTERN_ID, UIA_PROPERTY_ID,
+    UIA_ValuePatternId, UIA_ValueValuePropertyId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_VSC, MapVirtualKeyW};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
-    PW_RENDERFULLCONTENT, PostMessageW, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+    PostMessageW, PW_RENDERFULLCONTENT, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
     WM_RBUTTONUP,
 };
-use windows::core::{BSTR, IUnknown, PCWSTR};
+use windows::core::{BSTR, HSTRING, PCWSTR};
 
 /// Windows message parameters for a click at a client-relative point.
 const MK_LBUTTON: usize = 0x0001;
@@ -52,45 +50,73 @@ const MK_MBUTTON: usize = 0x0010;
 
 pub struct WindowsPlatform {
     overlay: crate::overlay_windows::WindowsOverlay,
-    /// UI Automation is COM, whose interfaces are not `Send`: an apartment belongs
-    /// to one thread. Rather than pretend otherwise, the pointer is boxed and the
-    /// value is re-created per call, which costs one CoCreateInstance and keeps the
-    /// type honest. The instance is reused within a thread, which is where a tree
-    /// walk actually happens.
-    automation: Mutex<Option<Box<IUIAutomation>>>,
 }
 
 impl WindowsPlatform {
     pub fn new() -> Self {
+        // Coordinates, window bounds and UI Automation rectangles are all in
+        // physical pixels only if the process says it is DPI aware. Declaring it
+        // once, before any window exists, is what makes that true; the value then
+        // needs no per-call conversion.
+        declare_dpi_awareness();
         WindowsPlatform {
             overlay: crate::overlay_windows::WindowsOverlay::new(),
-            automation: Mutex::new(None),
         }
     }
 
-    /// UI Automation is expensive to create, so one instance is kept for the life
-    /// of the process. COM initialisation happens on first use, on whichever
-    /// thread asks, because each caller thread needs its own apartment.
+    /// Create a UI Automation instance for the calling thread.
+    ///
+    /// A COM interface is not `Send` and an apartment belongs to one thread, while
+    /// the `Platform` trait object this half returns must be `Send + Sync`. So no
+    /// interface is cached: the calling thread's apartment is initialised and one
+    /// `IUIAutomation` is created per call. That is cheap by design — the
+    /// `CUIAutomation` registrar hands out a per-apartment singleton, so the call
+    /// is a reference acquisition rather than a fresh object graph.
     fn automation(&self) -> Result<IUIAutomation, Error> {
-        // A COM interface cannot be cloned across threads, and the direct deep
-        // clone is not available, so each call asks COM for its own reference. That
-        // is cheap: CoCreateInstance for CUIAutomation returns an existing
-        // singleton inside the same apartment.
-        let handle = self.automation.lock().unwrap();
-        let _ = handle;
         unsafe {
-            windows::Win32::System::Com::CoInitializeEx(
+            let status = windows::Win32::System::Com::CoInitializeEx(
                 None,
                 windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
             );
-            let automation: IUIAutomation = windows::core::CoCreateInstance(&CUIAutomation, None,
-                windows::Win32::System::Com::CLSCTX_INPROC_SERVER)
-                .map_err(|error| Error::operation(format!(
-                    "UI Automation could not be created: {error}"
-                )))?;
+            // `CoInitializeEx` returns an `HRESULT`, not a `Result`. A failure
+            // other than "this thread already uses the other apartment model"
+            // means UI Automation cannot work here at all, so it is reported
+            // rather than discarded. `RPC_E_CHANGED_MODE` is the tolerated case:
+            // the thread is already in a (multithreaded) apartment, which UIA is
+            // perfectly usable from.
+            if status.is_err() && status != RPC_E_CHANGED_MODE {
+                return Err(Error::operation(format!(
+                    "COM could not be initialised on this thread: {status:?}"
+                )));
+            }
+            let automation: IUIAutomation = windows::Win32::System::Com::CoCreateInstance(
+                &CUIAutomation,
+                None,
+                windows::Win32::System::Com::CLSCTX_INPROC_SERVER,
+            )
+            .map_err(|error| {
+                Error::operation(format!("UI Automation could not be created: {error}"))
+            })?;
             Ok(automation)
         }
     }
+}
+
+/// Ask Windows to treat this process as per-monitor DPI aware (v2).
+///
+/// Called once, from `new()`. A failure is expected when the awareness is already
+/// pinned by the executable's manifest, in which case the manifest's value is the
+/// one in force and ignoring this call is correct — there is nothing else to do
+/// about it and it does not affect any coordinate the helper reports.
+fn declare_dpi_awareness() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| unsafe {
+        use windows::Win32::UI::HiDpi::{
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+        };
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    });
 }
 
 impl Default for WindowsPlatform {
@@ -114,7 +140,7 @@ struct RawWindow {
 fn enumerate_raw(pid_filter: Option<i32>) -> Vec<RawWindow> {
     let mut collected: Vec<RawWindow> = Vec::new();
 
-    extern "system" fn callback(hwnd: HWND, context: LPARAM) -> windows::core::BOOL {
+    extern "system" fn callback(hwnd: HWND, context: LPARAM) -> BOOL {
         // SAFETY: the context is a pointer to a Vec<RawWindow> that outlives this
         // call, which is the contract EnumWindows documents for lParam.
         let windows = unsafe { &mut *(context.0 as *mut Vec<RawWindow>) };
@@ -153,12 +179,15 @@ fn enumerate_raw(pid_filter: Option<i32>) -> Vec<RawWindow> {
                 frame,
             });
         }
-        windows::core::BOOL(1)
+        BOOL(1)
     }
 
     let mut collected_ref: &mut Vec<RawWindow> = &mut collected;
     let context = LPARAM(&mut collected_ref as *mut _ as isize);
     unsafe {
+        // The callback cannot report a failure; `EnumWindows` only fails if the
+        // pointer is unusable, and the accumulator is live for the whole call, so
+        // there is nothing actionable to do with the result here.
         let _ = EnumWindows(Some(callback), context);
     }
     if let Some(wanted) = pid_filter {
@@ -167,18 +196,36 @@ fn enumerate_raw(pid_filter: Option<i32>) -> Vec<RawWindow> {
     collected
 }
 
-/// A process's display name, from the window class owner when possible.
+/// A process's display name, from the executable's base name.
 fn owner_name(pid: u32) -> String {
     use windows::Win32::System::ProcessStatus::K32GetModuleBaseNameW;
     use windows::Win32::System::Threading::{
         OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
     };
     unsafe {
-        let process = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid);
-        let Ok(process) = process else { return format!("pid {pid}") };
+        let process = OpenProcess(
+            PROCESS_QUERY_INFORMATION | PROCESS_VM_READ,
+            // `bInheritHandle` is a plain `BOOL`: false.
+            windows::Win32::Foundation::BOOL(0),
+            pid,
+        );
+        let Ok(process) = process else {
+            // The process is gone, or it belongs to a more privileged user. The
+            // pid is the only honest name left, so it is used rather than an
+            // error: `list_windows` must still report the window.
+            return format!("pid {pid}");
+        };
         let mut buffer = [0u16; 260];
-        let length = K32GetModuleBaseNameW(process, None, &mut buffer);
-        let _ = windows::Win32::Foundation::CloseHandle(process);
+        let length = K32GetModuleBaseNameW(
+            process,
+            // No specific module: null means the process's own image.
+            HMODULE::default(),
+            &mut buffer,
+        );
+        // The handle is closed regardless of what the name lookup returned; a
+        // failure to close would only leak one handle in a short-lived helper,
+        // and there is no way to react to it at this level.
+        let _ = CloseHandle(process);
         if length > 0 {
             String::from_utf16_lossy(&buffer[..length as usize])
         } else {
@@ -189,9 +236,10 @@ fn owner_name(pid: u32) -> String {
 
 fn hwnd_for(window_id: i64) -> Result<HWND, Error> {
     // The protocol's window id is the HWND value itself: it is stable for the
-    // window's lifetime and needs no separate registry.
-    let hwnd = HWND(window_id as isize);
-    if hwnd.0 == 0 {
+    // window's lifetime and needs no separate registry. `HWND` wraps a raw
+    // pointer in this crate version, so the integer is carried through it.
+    let hwnd = HWND(window_id as isize as *mut core::ffi::c_void);
+    if hwnd.is_invalid() {
         return Err(Error::invalid("window_id is not a valid handle"));
     }
     Ok(hwnd)
@@ -199,15 +247,21 @@ fn hwnd_for(window_id: i64) -> Result<HWND, Error> {
 
 /// Window id for the protocol: the raw HWND value.
 fn window_id_of(hwnd: HWND) -> i64 {
-    hwnd.0 as i64
+    hwnd.0 as isize as i64
 }
 
 /// Client-relative point from a top-left global point.
 fn client_point(hwnd: HWND, x: f64, y: f64) -> (i32, i32) {
     use windows::Win32::Foundation::POINT;
     use windows::Win32::Graphics::Gdi::ScreenToClient;
-    let mut point = POINT { x: x as i32, y: y as i32 };
+    let mut point = POINT {
+        x: x as i32,
+        y: y as i32,
+    };
     unsafe {
+        // A `false` result means the handle is not a window any more. The unmodified
+        // point is then returned, and the posted message simply goes nowhere, which
+        // is the same outcome as an error at this layer.
         let _ = ScreenToClient(hwnd, &mut point);
     }
     (point.x, point.y)
@@ -310,7 +364,7 @@ impl crate::platform::Platform for WindowsPlatform {
             _device: windows::Win32::Graphics::Gdi::HDC,
             _rect: *mut windows::Win32::Foundation::RECT,
             data: LPARAM,
-        ) -> windows::core::BOOL {
+        ) -> BOOL {
             // SAFETY: the context is a pointer to the accumulator tuple.
             let acc = unsafe { &mut *(data.0 as *mut UnionAccumulator) };
             let mut info = MONITORINFO::default();
@@ -322,7 +376,7 @@ impl crate::platform::Platform for WindowsPlatform {
                     acc.max_y = acc.max_y.max(info.rcMonitor.bottom as f64);
                 }
             }
-            windows::core::BOOL(1)
+            BOOL(1)
         }
 
         struct UnionAccumulator {
@@ -333,7 +387,12 @@ impl crate::platform::Platform for WindowsPlatform {
         }
         let mut acc = UnionAccumulator { min_x, min_y, max_x, max_y };
         unsafe {
-            let _ = EnumDisplayMonitors(None, None, Some(monitor), LPARAM(&mut acc as *mut _ as isize));
+            let _ = EnumDisplayMonitors(
+                None,
+                None,
+                Some(monitor),
+                LPARAM(&mut acc as *mut _ as isize),
+            );
         }
         min_x = acc.min_x;
         min_y = acc.min_y;
@@ -345,14 +404,16 @@ impl crate::platform::Platform for WindowsPlatform {
             max_x = 0.0;
             max_y = 0.0;
         }
-        // Per-monitor DPI is read from the primary display's own scale.
+        // The backing scale is the primary display's own DPI. `GetDC(None)` asks
+        // for the screen DC, whose `LOGPIXELSX` is the system DPI. A zero or
+        // negative value is not a real DPI, so the 1.0 default stands.
         unsafe {
-            use windows::Win32::Graphics::Gdi::{
-                GetDeviceCaps, LOGPIXELSX,
-            };
+            use windows::Win32::Graphics::Gdi::{GetDeviceCaps, LOGPIXELSX};
             let dc = GetDC(None);
             if !dc.is_invalid() {
-                let dpi = GetDeviceCaps(Some(dc), LOGPIXELSX) as f64;
+                // The screen DC is a bare `HDC`, not an `Option<HDC>`: that is the
+                // crate's signature for `GetDeviceCaps`.
+                let dpi = GetDeviceCaps(dc, LOGPIXELSX) as f64;
                 ReleaseDC(None, dc);
                 if dpi > 0.0 {
                     scale = dpi / 96.0;
@@ -374,17 +435,26 @@ impl crate::platform::Platform for WindowsPlatform {
     fn perform_action(&self, window_id: i64, element_index: usize, action: &str)
         -> Result<(), Error> {
         let element = resolve_element(&self.automation()?, window_id, element_index)?;
-        unsafe {
-            // "AXPress" comes from the macOS vocabulary the model already learned;
-            // on Windows it means the Invoke pattern.
-            let _ = action;
-            let pattern: IUIAutomationInvokePattern = element
-                .GetCurrentPatternAs(UIA_InvokePatternId)
-                .map_err(|error| Error::operation(format!(
-                    "this element does not support Invoke: {error}"
-                )))?;
-            pattern.Invoke()
-                .map_err(|error| Error::operation(format!("Invoke failed: {error}")))
+        // The element list this half reports advertises `Invoke` (and `Value`, which
+        // is handled by `set_value`). An unadvertised action is refused with the
+        // real reason rather than silently performed as an invoke, so a model that
+        // guessed an action name learns what is actually available.
+        match action {
+            "Invoke" | "AXPress" => unsafe {
+                let pattern: IUIAutomationInvokePattern = element
+                    .GetCurrentPatternAs(UIA_InvokePatternId)
+                    .map_err(|error| {
+                        Error::operation(format!(
+                            "this element does not support Invoke: {error}"
+                        ))
+                    })?;
+                pattern
+                    .Invoke()
+                    .map_err(|error| Error::operation(format!("Invoke failed: {error}")))
+            },
+            other => Err(Error::invalid(format!(
+                "Windows elements support \"Invoke\"; \"{other}\" has no UI Automation pattern here"
+            ))),
         }
     }
 
@@ -393,10 +463,14 @@ impl crate::platform::Platform for WindowsPlatform {
         unsafe {
             let pattern: IUIAutomationValuePattern = element
                 .GetCurrentPatternAs(UIA_ValuePatternId)
-                .map_err(|error| Error::operation(format!(
-                    "this element has no settable value: {error}"
-                )))?;
-            pattern.SetValue(&HSTRING::from(value))
+                .map_err(|error| {
+                    Error::operation(format!(
+                        "this element has no settable value: {error}"
+                    ))
+                })?;
+            // `SetValue` takes a `BSTR` in this crate version, not an `HSTRING`.
+            pattern
+                .SetValue(&BSTR::from(value))
                 .map_err(|error| Error::operation(format!("SetValue failed: {error}")))
         }
     }
@@ -643,12 +717,12 @@ impl crate::platform::Platform for WindowsPlatform {
 
     fn raise_window(&self, window_id: i64) -> Result<bool, Error> {
         use windows::Win32::UI::WindowsAndMessaging::{
-            SetWindowPos, HWND_TOP, SWP_NOMOVE, SWP_NOSIZE,
+            HWND_TOP, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
         };
         let hwnd = hwnd_for(window_id)?;
         unsafe {
-            SetWindowPos(hwnd, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE)
-                .map(|_| true)
+            SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE)
+                .map(|()| true)
                 .map_err(|error| Error::operation(format!("could not raise window: {error}")))
         }
     }
