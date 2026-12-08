@@ -1,0 +1,61 @@
+name: Windows compile
+
+# Windows is not a supported target yet, but the platform implementation must at
+# least keep compiling: this job is the only feedback loop for a machine nobody on
+# the project owns. It verifies the Swift toolchain accepts the files and that the
+# WinSDK symbols they call actually exist.
+#
+# It deliberately does NOT claim the behaviour works. Real verification needs an
+# interactive Windows session, which is still outstanding.
+
+on:
+  push:
+    paths:
+      - 'native/Windows/**'
+      - 'native/Contract/**'
+      - '.github/workflows/windows.yml'
+  pull_request:
+    paths:
+      - 'native/Windows/**'
+      - 'native/Contract/**'
+  workflow_dispatch:
+
+jobs:
+  compile:
+    name: Compile Windows platform (${{ matrix.arch }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            swiftArch: x86_64
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Swift on Windows
+        uses: compnerd/gha-setup-swift@main
+        with:
+          # A Swift release that ships a Windows toolchain including WinSDK.
+          branch: swift-6.0-release
+          tag: swift-6.0-RELEASE
+          release-version: '6.0'
+          release-type: release
+
+      - name: Show toolchain
+        run: swift --version
+
+      - name: Typecheck the platform contract and Windows implementation
+        run: |
+          swiftc -typecheck ^
+            native/Contract/PlatformContract.swift ^
+            native/Windows/WindowsPlatform.swift ^
+            native/Windows/UIAutomation.swift ^
+            native/Windows/Capture.swift ^
+            native/Windows/Overlay.swift
+
+      - name: Fail if the Windows sources reference undefined symbols
+        # swiftc already rejects them; this step exists to state the intent so a
+        # future loosening of the compile step cannot hide the problem.
+        run: echo "typecheck passed"

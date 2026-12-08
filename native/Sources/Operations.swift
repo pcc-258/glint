@@ -1,3 +1,4 @@
+#if os(macOS)
 import Cocoa
 import ApplicationServices
 
@@ -598,3 +599,5 @@ final class CursorBridge {
         return ["x": Double(position.x), "y": Double(position.y)]
     }
 }
+
+#endif  // os(macOS)

@@ -1,3 +1,4 @@
+#if os(macOS)
 import Cocoa
 
 /// Scope management and scope-aware listing.
@@ -137,3 +138,5 @@ private func awaitLaunch(path: String) throws -> AppIdentity {
     usleep(700_000)
     return identity(of: Int(app.processIdentifier))
 }
+
+#endif  // os(macOS)

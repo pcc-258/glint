@@ -1,3 +1,4 @@
+#if os(macOS)
 import Cocoa
 import CoreGraphics
 import ApplicationServices
@@ -275,3 +276,5 @@ final class InputDriver {
         return true
     }
 }
+
+#endif  // os(macOS)

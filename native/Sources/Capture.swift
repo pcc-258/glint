@@ -1,3 +1,4 @@
+#if os(macOS)
 import Cocoa
 import CoreGraphics
 import ScreenCaptureKit
@@ -185,3 +186,5 @@ func cropScreenshot(_ capture: CaptureResult, window: WinInfo, region: CGRect,
 extension WindowCapturer {
     static func encodePNGPublic(_ image: CGImage) -> Data? { return encodePNG(image) }
 }
+
+#endif  // os(macOS)

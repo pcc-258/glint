@@ -1,3 +1,4 @@
+#if os(macOS)
 import Cocoa
 import CoreGraphics
 
@@ -214,3 +215,5 @@ func installedApplications() -> [AppInfo] {
     }
     return result
 }
+
+#endif  // os(macOS)

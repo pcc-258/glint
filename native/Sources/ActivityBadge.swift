@@ -1,3 +1,4 @@
+#if os(macOS)
 import Cocoa
 import QuartzCore
 
@@ -219,3 +220,5 @@ final class ActivityBadge {
         })
     }
 }
+
+#endif  // os(macOS)

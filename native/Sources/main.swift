@@ -1,3 +1,4 @@
+#if os(macOS)
 import Cocoa
 import Foundation
 import Darwin
@@ -313,3 +314,5 @@ let app = NSApplication.shared
 let delegate = HelperDelegate()
 app.delegate = delegate
 app.run()
+
+#endif  // os(macOS)

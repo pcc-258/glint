@@ -1,3 +1,4 @@
+#if os(macOS)
 import Foundation
 import Darwin
 
@@ -115,3 +116,5 @@ enum SocketError: Error, CustomStringConvertible {
         }
     }
 }
+
+#endif  // os(macOS)

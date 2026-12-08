@@ -1,3 +1,4 @@
+#if os(macOS)
 import Cocoa
 import ApplicationServices
 
@@ -415,3 +416,5 @@ final class SnapshotStore {
         }
     }
 }
+
+#endif  // os(macOS)

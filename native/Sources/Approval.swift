@@ -1,3 +1,4 @@
+#if os(macOS)
 import Cocoa
 import Foundation
 
@@ -358,3 +359,5 @@ func authorizeApp(pid: Int, action: String) throws -> AppIdentity {
         throw RPCError.permission(message)
     }
 }
+
+#endif  // os(macOS)

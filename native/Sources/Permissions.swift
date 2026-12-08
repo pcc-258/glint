@@ -1,3 +1,4 @@
+#if os(macOS)
 import Cocoa
 import ApplicationServices
 
@@ -219,3 +220,5 @@ func resolveProcessTarget(_ params: Params) throws -> ProcessTarget {
     }
     throw RPCError.invalidArgument("provide either window_id or pid")
 }
+
+#endif  // os(macOS)

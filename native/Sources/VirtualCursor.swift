@@ -1,3 +1,4 @@
+#if os(macOS)
 import Cocoa
 import QuartzCore
 
@@ -331,3 +332,5 @@ final class VirtualCursor {
         }
     }
 }
+
+#endif  // os(macOS)

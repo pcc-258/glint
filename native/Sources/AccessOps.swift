@@ -1,3 +1,4 @@
+#if os(macOS)
 import Cocoa
 
 /// Explicit grant and revocation of computer-use authority.
@@ -131,3 +132,5 @@ func opAccessRevoke(_ params: Params) throws -> [String: Any] {
     }
     return ["revoked": [target.displayName], "bundle_ids": [target.bundleId]]
 }
+
+#endif  // os(macOS)

@@ -1,3 +1,4 @@
+#if os(macOS)
 import Foundation
 
 /// A deliberate limitation of where the agent may act.
@@ -96,3 +97,5 @@ extension RPCError {
         return RPCError.outOfScopeInternal(message)
     }
 }
+
+#endif  // os(macOS)

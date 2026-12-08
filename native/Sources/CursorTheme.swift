@@ -1,3 +1,4 @@
+#if os(macOS)
 import Cocoa
 import QuartzCore
 
@@ -250,3 +251,5 @@ func makeCursorGlyph(theme: CursorTheme) -> CALayer {
 
     return container
 }
+
+#endif  // os(macOS)

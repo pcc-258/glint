@@ -1,3 +1,4 @@
+#if os(macOS)
 import Cocoa
 import UniformTypeIdentifiers
 
@@ -95,3 +96,5 @@ private func pickImageFile() -> String? {
     }
     return result
 }
+
+#endif  // os(macOS)
