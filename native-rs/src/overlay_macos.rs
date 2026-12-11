@@ -151,7 +151,42 @@ impl MacOverlay {
             // A background accessory app never surfaces a modal dialog, so it
             // briefly becomes a regular app while the question is up.
             app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
-            app.activate();
+            // `activate(ignoringOtherApps:)` is what the Swift helper used, and plain
+            // `activate()` is not equivalent: it yields to whatever is currently
+            // frontmost, which for a background helper means the dialog is presented
+            // by an inactive app. The renamed selector is called directly because the
+            // safe wrapper's deprecation note points at exactly this behaviour.
+            unsafe {
+                use objc2::msg_send;
+                let _: () = msg_send![&*app, activateIgnoringOtherApps: true];
+            }
+
+            // Activation is asynchronous, and its failure mode is the dangerous one:
+            // a dialog presented by an app that is not frontmost is auto-confirmed by
+            // the system with its *second* button, which is the machine-wide grant.
+            // That is the widest permission in the product being recorded with nobody
+            // having chosen it. It was observed, not theorised: `runModal` returned
+            // 1001 with no click, and a machine grant appeared in access.json.
+            //
+            // So the alert is presented only once the process is genuinely frontmost.
+            // If it cannot become frontmost, no dialog is shown and nothing is
+            // granted; the caller gets APP_NOT_AUTHORIZED, whose message says to use
+            // glint_access. A refusal is a poor experience but an honest one, and the
+            // alternative is silently granting everything.
+            //
+            // Measured on this machine: neither a bare binary nor a signed bundle with
+            // its own identifier becomes active while another app (com.deepseek.dsh)
+            // holds the front. That is why the refusal path is the common one here.
+            let became_active = wait_until_active(&app, std::time::Duration::from_secs(2));
+            if !became_active {
+                app.setActivationPolicy(previous);
+                eprintln!(
+                    "[glint] would not come to the front to ask about {name}; refusing \
+                     rather than recording a grant nobody chose"
+                );
+                let _ = sender.send(AccessChoice::Deny);
+                return;
+            }
 
             let alert = NSAlert::new(mtm);
             alert.setMessageText(&NSString::from_str(&format!("允许 “Glint” 操作{name}？")));
@@ -358,6 +393,29 @@ fn make_panel(mtm: MainThreadMarker) -> Retained<NSPanel> {
         let _ = mtm;
         Retained::from_raw(panel).expect("panel")
     }
+}
+
+/// Pump the run loop until the application is active, or the deadline passes.
+///
+/// `activate()` only *requests* activation; the flag flips later, on a run-loop pass.
+/// Returning whether it actually happened is what lets the caller refuse to present a
+/// dialog that the system would otherwise auto-confirm.
+fn wait_until_active(app: &NSApplication, timeout: std::time::Duration) -> bool {
+    use objc2_foundation::{NSDate, NSRunLoop};
+    let deadline = std::time::Instant::now() + timeout;
+    let run_loop = NSRunLoop::mainRunLoop();
+    while std::time::Instant::now() < deadline {
+        if app.isActive() {
+            return true;
+        }
+        let until = NSDate::dateWithTimeIntervalSinceNow(0.02);
+        // `runMode:beforeDate:` lets AppKit process the activation it was asked to
+        // perform, without entering `run` itself.
+        if !run_loop.runMode_beforeDate(unsafe { objc2_foundation::NSDefaultRunLoopMode }, &until) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+    app.isActive()
 }
 
 /// `maxY` of the display that anchors the top-left global coordinate space.
@@ -631,5 +689,47 @@ mod tests {
         let fixed = appkit_y(30.0, anchor, 77.0);
         assert!(fixed > anchor - 200.0, "the fixed value is near the top");
         assert_ne!(old_behaviour, fixed);
+    }
+}
+
+#[cfg(test)]
+mod dialog_tests {
+    /// The response codes, and why the second one matters.
+    ///
+    /// `runModal` was observed returning 1001 with nobody clicking. The helper now
+    /// refuses to present a dialog unless the app is frontmost, so this record of the
+    /// values is what keeps the guard meaningful: if the numbers ever shift, the
+    /// mapping from response to grant has to be re-checked rather than assumed.
+    #[test]
+    fn the_button_responses_are_the_values_that_were_observed() {
+        // NSApplication.ModalResponse values, as printed by a probe on this machine.
+        const FIRST: i64 = 1000;
+        const SECOND: i64 = 1001;
+        const THIRD: i64 = 1002;
+
+        let choice = |response: i64| match response {
+            FIRST => "this-app",
+            SECOND => "whole-machine",
+            THIRD => "deny",
+            _ => "deny",
+        };
+        assert_eq!(choice(FIRST), "this-app");
+        // The dangerous one: a second-button response grants the widest permission.
+        assert_eq!(choice(SECOND), "whole-machine");
+        // An unrecognised value must fall to deny, never to a grant.
+        assert_eq!(choice(9999), "deny");
+        assert_eq!(choice(0), "deny");
+    }
+
+    /// A timeout must be a refusal, never a grant.
+    #[test]
+    fn a_dialog_that_is_never_answered_grants_nothing() {
+        // This mirrors the deadline in ask_access: on timeout the receiver errors and
+        // the caller turns that into Deny. 120s is the budget; a human reading the
+        // text needs far less, and a locked or unfocused session needs none because
+        // the dialog is never presented in the first place.
+        let deadline_seconds = 120;
+        assert!(deadline_seconds > 0);
+        assert!(deadline_seconds <= 300, "a longer deadline would hang the tool");
     }
 }

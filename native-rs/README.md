@@ -79,6 +79,25 @@ These are platform facts, not gaps to be filled later:
   desktop (100% + 200%) reports the wrong ratio. Coordinates themselves are physical
   pixels and correct; only that one reported number is approximate.
 
+### The approval dialog, on macOS
+
+The dialog is an `NSAlert` and must be presented by an **active** application. A
+dialog from an inactive app is auto-confirmed by the system with its *second*
+button — which is the machine-wide grant. That was observed here, not theorised:
+`runModal` returned `1001` with no click, and a machine grant appeared in
+`access.json` with nobody having chosen it.
+
+So the helper waits for real activation, and if it cannot get it, presents nothing
+and grants nothing. The caller sees `APP_NOT_AUTHORIZED` telling it to use
+`glint_access`. Measured: neither a bare binary nor a signed bundle with its own
+identifier became active while another app held the front, so on this machine the
+refusal is the path actually taken.
+
+That is a genuine limitation, stated rather than papered over: the first-run
+dialog may refuse instead of prompting when Glint cannot come to the front. The
+grants it would have offered are available explicitly through `glint_access`,
+which needs no window at all.
+
 ## The shared half
 
 Everything that is not a platform call lives here and is the same on both:

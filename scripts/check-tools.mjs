@@ -78,6 +78,17 @@ try {
   const screenRecording = permissions.value.screen_recording
   console.log(`  accessibility=${accessibility} screen_recording=${screenRecording}`)
 
+  // Grant access explicitly. The approval dialog is only presented when the helper can
+  // become frontmost; when it cannot, the helper refuses on purpose rather than
+  // recording a grant nobody chose - so a test cannot rely on the prompt. A refusal is
+  // also remembered as a denial, and a denial deliberately outranks even the machine
+  // grant, so the state is cleared first.
+  console.log('\naccess')
+  await run('glint_access', { action: 'revoke', level: 'all' })
+  const granted = await run('glint_access', { action: 'grant', level: 'machine' })
+  check('machine tier can be granted without a dialog', granted.value.machine === true,
+    `machine=${granted.value.machine}`)
+
   console.log('\napps')
   const apps = await run('glint_list_apps', { running_only: true })
   check('apps listed', apps.value.count > 0, `count=${apps.value.count}`)

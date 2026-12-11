@@ -56,6 +56,20 @@ try {
   if (!permissions.accessibility) notes.push('Accessibility is missing: run "npm run smoke" again after granting it, or call glint_permissions with request:true inside DSH.')
   if (!permissions.screen_recording) notes.push('Screen Recording is missing: screenshots will fail until it is granted.')
 
+  // Grant access explicitly rather than relying on a dialog. The dialog only appears
+  // when the helper can become frontmost; when it cannot, the helper refuses on
+  // purpose instead of recording a grant nobody chose. A test that depended on the
+  // prompt would therefore fail for the right reason and tell us nothing about the
+  // tool surface, so the grant is made through the API that needs no window.
+  section('access')
+  // Clear first: a previous refusal is recorded as a denial, and a denial deliberately
+  // outranks even the machine grant, so a stale refusal from an earlier run would make
+  // every following call fail for a reason unrelated to the tool under test.
+  await client.call('access_revoke_all')
+  const granted = await client.call('access_grant', { level: 'machine' })
+  check('machine tier can be granted without a dialog', granted.machine === true,
+    `machine=${granted.machine}`)
+
   // A shutdown that does not actually exit leaves the old process holding the socket.
   // The next launch then finds a socket that accepts and never answers, and every call
   // hangs to its own timeout — a regression that is invisible until you restart, so it
