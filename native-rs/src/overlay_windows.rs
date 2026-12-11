@@ -45,7 +45,8 @@ impl WindowsOverlay {
             state: Arc::new(Mutex::new(OverlayState {
                 x: 0.0,
                 y: 0.0,
-                enabled: true,
+                // Hidden until an action asks for it; same rule as the macOS overlay.
+                enabled: false,
                 theme: CursorTheme::builtin(CursorKind::Arrow, 1.0),
                 badges: Vec::new(),
             })),
@@ -76,6 +77,8 @@ impl crate::platform::Overlay for WindowsOverlay {
         let mut state = self.state.lock().unwrap();
         state.x = x;
         state.y = y;
+        // Moving the pointer is an action, so the glyph joins it.
+        state.enabled = true;
     }
 
     fn animate_to(&self, x: f64, y: f64, duration_ms: u64, button: MouseButton) {

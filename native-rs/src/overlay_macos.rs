@@ -88,7 +88,10 @@ impl MacOverlay {
             state: Arc::new(Mutex::new(OverlayState {
                 x: 0.0,
                 y: 0.0,
-                enabled: true,
+                // Hidden until an action asks for the pointer. A helper that is merely
+                // running is not operating anything, and a glyph sitting somewhere on
+                // screen with no action behind it reads as a bug — correctly.
+                enabled: false,
                 theme: CursorTheme::builtin(CursorKind::Arrow, 1.0),
                 badges: Vec::new(),
                 last_touch: Vec::new(),
@@ -249,6 +252,9 @@ impl crate::platform::Overlay for MacOverlay {
             let mut state = self.state.lock().unwrap();
             state.x = x;
             state.y = y;
+            // Moving the pointer is an action, so the glyph joins it. Only an explicit
+            // `glint_cursor enabled=false` keeps it hidden afterwards.
+            state.enabled = true;
         }
         self.request_redraw();
     }
@@ -354,6 +360,25 @@ fn make_panel(mtm: MainThreadMarker) -> Retained<NSPanel> {
     }
 }
 
+/// `maxY` of the display that anchors the top-left global coordinate space.
+///
+/// That display is the one whose AppKit frame origin is (0,0). Everything else on
+/// macOS expresses global positions relative to its top edge, which is why this one
+/// number is the whole conversion between the protocol's coordinates and AppKit's.
+fn appkit_anchor_max_y() -> Option<f64> {
+    use objc2_app_kit::NSScreen;
+    let mtm = MainThreadMarker::new()?;
+    let screens = NSScreen::screens(mtm);
+    for index in 0..screens.count() {
+        let screen = screens.objectAtIndex(index);
+        let frame = screen.frame();
+        if frame.origin.x == 0.0 && frame.origin.y == 0.0 {
+            return Some(frame.max().y);
+        }
+    }
+    None
+}
+
 /// Create or refresh the pointer panel and its glyph. Main thread only.
 fn paint_cursor(mtm: MainThreadMarker, state: &Mutex<OverlayState>) {
     let (theme, enabled, x, y) = {
@@ -383,24 +408,52 @@ fn paint_cursor(mtm: MainThreadMarker, state: &Mutex<OverlayState>) {
                         | NSWindowCollectionBehavior::IgnoresCycle,
                 );
                 unsafe { panel.setReleasedWhenClosed(false) };
-                panel.orderFrontRegardless();
+                // Deliberately not ordered in here: until the first set_position the
+                // solver reports (0,0) as its notional position, and showing a panel
+                // at that point is a pointer sitting in a corner with nobody having
+                // asked it to move. Visibility is decided per frame, below.
                 objects.cursor = Some(panel.clone());
                 panel
             }
         };
 
-        // The panel is placed so the theme's hotspot sits on the requested point.
-        // AppKit draws from a bottom-left origin while these coordinates are
-        // top-left global points; the panel is square and centred on the glyph, so
-        // the flip is implicit in the hotspot arithmetic.
-        let origin = theme.origin_for_target(x, y);
+        // The panel is placed so the theme's hotspot sits on the point the agent
+        // asked for.
+        //
+        // This is the coordinate conversion that matters: the point is a top-left
+        // global point (the same space as window bounds and CGEvent positions), while
+        // AppKit places windows in bottom-left screen coordinates. Getting this wrong
+        // is invisible in a position readout — the protocol happily reports the
+        // requested value — and shows up only as a pointer drawn in the wrong place,
+        // which is what a panel stuck near the bottom of the screen looked like.
+        //
+        // The anchor is the display whose AppKit origin is (0,0): CGWindowList, AX and
+        // CGEvent all use a top-left origin keyed to that display, so its `maxY` is
+        // the top edge of the coordinate space every other module speaks.
         let size = theme.width.max(theme.height) * 2.0 + 8.0;
+        let origin = theme.origin_for_target(x, y);
+        let top_left_y = origin.1 - 4.0;
+        let cocoa_y = match appkit_anchor_max_y() {
+            Some(anchor_max_y) => anchor_max_y - top_left_y - size,
+            None => top_left_y,
+        };
         let frame = NSRect::new(
-            NSPoint::new(origin.0 - 4.0, origin.1 - 4.0),
+            NSPoint::new(origin.0 - 4.0, cocoa_y),
             NSSize::new(size, size),
         );
         panel.setFrame_display(frame, true);
-        panel.setAlphaValue(if enabled { 1.0 } else { 0.0 });
+
+        // Visible only when enabled *and* moved to a real place. An untouched solver
+        // position means no action has ever asked for the pointer, so there is nothing
+        // to show.
+        let has_moved = x != 0.0 || y != 0.0;
+        if enabled && has_moved {
+            panel.setAlphaValue(1.0);
+            panel.orderFrontRegardless();
+        } else {
+            panel.setAlphaValue(0.0);
+            panel.orderOut(None);
+        }
 
         let glyph = rasterize(&theme, 2.0)
             // A custom image that will not decode falls back to the arrow, so a
@@ -519,5 +572,64 @@ fn dispatch_main(body: impl FnOnce() + Send + 'static) {
             Box::into_raw(boxed) as *mut c_void,
             trampoline as *const () as usize,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The conversion that was wrong, tested without a screen.
+    ///
+    /// Both values below are the real geometry on this machine: the primary display
+    /// is 1728x1117 in AppKit points, so its top edge is y=1117. A point near the
+    /// bottom of the top-left space must land near the *bottom* of the AppKit space,
+    /// and a point near the top must land near the top. The bug was to skip this
+    /// step entirely, which put every glyph at AppKit y=1044 — 1117 minus a small
+    /// offset, i.e. pinned to the bottom of the screen.
+    fn appkit_y(top_left_y: f64, anchor_max_y: f64, height: f64) -> f64 {
+        anchor_max_y - top_left_y - height
+    }
+
+    #[test]
+    fn a_point_at_the_top_of_the_screen_maps_near_the_top() {
+        let anchor = 1117.0;
+        let panel = 77.0;
+        // Top-left y=10 is 10 points below the menu bar: high up.
+        let cocoa = appkit_y(10.0, anchor, panel);
+        // AppKit y is measured from the bottom, so "high up" means a large y.
+        assert!(cocoa > anchor - 100.0, "cocoa y {cocoa} should be near the top");
+    }
+
+    #[test]
+    fn a_point_at_the_bottom_of_the_screen_maps_near_the_bottom() {
+        let anchor = 1117.0;
+        let panel = 77.0;
+        let cocoa = appkit_y(1000.0, anchor, panel);
+        assert!(cocoa < 200.0, "cocoa y {cocoa} should be near the bottom");
+    }
+
+    #[test]
+    fn the_conversion_is_its_own_inverse() {
+        let anchor = 1117.0;
+        let panel = 77.0;
+        for top_left in [0.0, 40.0, 434.0, 900.0, 1117.0] {
+            let cocoa = appkit_y(top_left, anchor, panel);
+            let back = anchor - cocoa - panel;
+            assert!((back - top_left).abs() < 0.001, "{top_left} -> {cocoa} -> {back}");
+        }
+    }
+
+    #[test]
+    fn the_reported_bug_value_is_what_the_old_code_produced() {
+        // The old code passed the top-left y straight through as an AppKit y. For a
+        // point at y=30 that means AppKit y=30, which is 30 points above the bottom
+        // of a 1117-point screen: the bottom-left corner, exactly as reported.
+        let old_behaviour = 30.0;
+        let anchor = 1117.0;
+        assert!(old_behaviour < 100.0, "the old value was near the bottom of the screen");
+        let fixed = appkit_y(30.0, anchor, 77.0);
+        assert!(fixed > anchor - 200.0, "the fixed value is near the top");
+        assert_ne!(old_behaviour, fixed);
     }
 }

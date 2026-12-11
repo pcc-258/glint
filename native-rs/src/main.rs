@@ -54,16 +54,24 @@ fn main() {
     {
         glint_native::overlay_macos::init_app();
 
+        // One helper per user, or every copy draws its own pointer and they stack up
+        // in the corner. `open -g -n` deliberately starts a new instance, so two
+        // copies of the app easily end up running: nothing else would notice.
+        let socket = std::env::var("DSH_CU_SOCKET")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| support.join("socket"));
+        if glint_native::transport::is_alive(&socket) {
+            eprintln!(
+                "a helper is already listening on {}; this launch exits so there is only one pointer",
+                socket.display()
+            );
+            std::process::exit(0);
+        }
+
         // The socket server owns its own thread so the main thread stays free for
         // AppKit: a modal dialog must not stop the helper from accepting connections.
         let handler: &'static (dyn Fn(&str) -> String + Send + Sync) =
             &glint_native::dispatch::dispatch;
-        // The host pins the socket path through the environment: a
-        // LaunchServices-launched app does not necessarily inherit the host's tmpdir,
-        // so the path has to be handed over rather than guessed on both sides.
-        let socket = std::env::var("DSH_CU_SOCKET")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|_| support.join("socket"));
         let socket_for_thread = socket.clone();
         std::thread::spawn(move || {
             match glint_native::transport::serve(&socket_for_thread, handler) {

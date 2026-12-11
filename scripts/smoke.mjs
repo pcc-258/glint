@@ -138,13 +138,18 @@ try {
 
     section('agent cursor')
     const before = await client.call('cursor_state')
-    check('cursor enabled by default', before.enabled === true)
+    // A helper that is merely running is not operating anything, so the glyph starts
+    // hidden. Showing one with no action behind it reads as a bug, and it was: a panel
+    // appeared in a corner on every launch. Visibility is turned on by an action.
+    check('cursor is hidden before any action', before.enabled === false,
+      `enabled=${before.enabled}`)
     // Assert the cursor LANDED where asked, not that it moved: repeating a smoke
     // run against the same window legitimately leaves it in place.
     const requested = await client.call('mouse_move', {
       window_id: target.window_id, relative: true, x: 420, y: 380, move_duration_ms: 0,
     })
     const after = await client.call('cursor_state')
+    check('an action turns the pointer on', after.enabled === true, `enabled=${after.enabled}`)
     const expected = requested.target_global
     const landed = Math.abs(after.position.x - expected.x) < 1 && Math.abs(after.position.y - expected.y) < 1
     check('cursor landed on the requested point', landed,
