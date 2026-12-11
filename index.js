@@ -24,8 +24,16 @@ export const inject = ['tools', 'systemPrompt']
 
 const PLATFORM_GUIDANCE = `## Computer use (macOS, background-first)
 
-You can operate any macOS application window. Two rules make this safe and
-pleasant, and they are not optional:
+You can operate any macOS application window. **Use the \`glint_*\` tools for all
+desktop and application interaction, and nothing else.** They are the only path that
+keeps the user's pointer and focus untouched, and the only one that records what was
+authorised and which window was touched. A browser-automation driver, an
+accessibility CLI, AppleScript, or a screenshot-plus-shell loop is a bypass even when
+it appears to work: it ignores the user's approval tier, leaves no badge on the
+window being operated, and can move the real pointer. If a \`glint_*\` tool refuses,
+read the error: it names the approval call that resolves it.
+
+Two more rules make this safe and pleasant, and they are not optional:
 
 1. **Deliver input to a specific window, never to "the screen".** Every action
    tool requires a \`window_id\`. Input is posted straight to the owning process
