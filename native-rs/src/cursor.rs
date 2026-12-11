@@ -476,9 +476,77 @@ fn stroke_segment(glyph: &mut Glyph, from: (f64, f64), to: (f64, f64), width: f6
     }
 }
 
+/// The "this window is being operated" capsule, drawn as an RGBA bitmap.
+///
+/// Painted here rather than assembled from layers so it is testable without a screen
+/// and looks identical on both platforms: an accent pill, a pulsing dot, and the label
+/// text is composited by the platform on top. The geometry is the Swift badge's, so a
+/// user who saw the earlier version sees the same thing.
+pub fn badge_bitmap(width: u32, height: u32) -> Glyph {
+    let mut glyph = Glyph::new(width, height);
+    // Accent, from the Swift badge: a calm blue that reads on light and dark chrome.
+    const ACCENT: [u8; 4] = [26, 115, 250, 245];
+    const WHITE: [u8; 4] = [255, 255, 255, 255];
+
+    let radius = height as f64 / 2.0;
+    // A rounded capsule is a rectangle with a semicircle at each end. Drawing it as
+    // the union of one rect and two circles keeps the edge smooth without a path
+    // rasterizer.
+    for y in 0..height {
+        for x in 0..width {
+            let mut covered = 0u32;
+            for sy in 0..SUPERSAMPLE {
+                for sx in 0..SUPERSAMPLE {
+                    let px = x as f64 + (sx as f64 + 0.5) / SUPERSAMPLE as f64;
+                    let py = y as f64 + (sy as f64 + 0.5) / SUPERSAMPLE as f64;
+                    let in_body = px >= radius && px <= width as f64 - radius;
+                    let left = (px - radius).powi(2) + (py - radius).powi(2) <= radius * radius;
+                    let right = (px - (width as f64 - radius)).powi(2)
+                        + (py - radius).powi(2) <= radius * radius;
+                    if in_body || left || right {
+                        covered += 1;
+                    }
+                }
+            }
+            if covered == 0 {
+                continue;
+            }
+            let coverage = covered as f64 / (SUPERSAMPLE * SUPERSAMPLE) as f64;
+            let alpha = (ACCENT[3] as f64 * coverage).round() as u8;
+            glyph.blend(x, y, [ACCENT[0], ACCENT[1], ACCENT[2], alpha]);
+        }
+    }
+
+    // The dot: 7px, vertically centred, 8px in from the left.
+    let dot_radius = height as f64 * 0.16;
+    let dot_cx = height as f64 / 2.0 + 1.0;
+    let dot_cy = height as f64 / 2.0;
+    fill_circle(&mut glyph, dot_cx, dot_cy, dot_radius, WHITE);
+    glyph
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_badge_is_a_rounded_capsule_with_a_dot() {
+        let glyph = badge_bitmap(96, 22);
+        assert_eq!((glyph.width, glyph.height), (96, 22));
+        // The middle must be filled: that is the body of the capsule.
+        let middle = glyph.pixel(48, 11);
+        assert!(middle[3] > 200, "capsule body is not opaque: {middle:?}");
+        // The corner must be transparent: that is what makes it a capsule, and a
+        // square badge over a title bar looks like a bug.
+        assert_eq!(glyph.pixel(1, 1)[3], 0, "corner should be transparent");
+        // The dot must be white against the accent.
+        let dot = glyph.pixel(dot_cx_px(22), 11);
+        assert!(dot[0] > 200 && dot[1] > 200 && dot[2] > 200, "dot missing: {dot:?}");
+    }
+
+    fn dot_cx_px(height: u32) -> u32 {
+        (height as f64 / 2.0 + 1.0) as u32
+    }
 
     #[test]
     fn every_builtin_theme_draws_something() {

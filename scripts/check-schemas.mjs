@@ -19,7 +19,7 @@ import { cursorThemeTools } from '../lib/cursor-schemas.js'
 import { toJsonSchema } from '../lib/schema-adapter.js'
 
 const all = [...tools, ...accessTools, ...cursorThemeTools]
-const DOCUMENTED_COUNT = 24
+const DOCUMENTED_COUNT = 25
 
 let failures = 0
 function check(label, ok, detail) {

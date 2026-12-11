@@ -1312,28 +1312,41 @@ fn flags_from_names(names: &[String]) -> CGEventFlags {
 }
 
 /// Press or release one modifier key, for the hold_key tool.
+/// Hold or release one key, for the hold_key tool.
+///
+/// A bare modifier name (`"shift"`) is what this is mostly used for, and it is not a
+/// chord: `parse_chord` rejects it, because pressing and releasing shift means nothing.
+/// A full chord holds its modifier set and then the key itself.
 pub fn hold_key(pid: i32, chord: &str, down: bool) -> Result<(), Error> {
-    let Some(parsed) = crate::keys::parse_chord(chord) else {
-        return Err(Error::invalid(format!("unknown key \"{chord}\"")));
-    };
     let Some(source) = event_source() else {
         return Err(Error::operation("could not create an event source"));
     };
-    // A bare modifier name ("shift") is what hold_key is mostly used for; a full
-    // chord holds the whole thing.
-    let mut codes = crate::macos_keys::modifier_key_codes(parsed.modifiers);
-    if codes.is_empty() {
-        if let Some(code) = crate::macos_keys::resolve(&parsed) {
-            codes.push((crate::macos_keys::chord_flags(parsed.modifiers), code));
-        } else {
-            return Err(Error::invalid(format!("no key code for \"{chord}\"")));
+
+    if let Some(modifiers) = crate::keys::parse_modifier_hold(chord) {
+        for (flag, code) in crate::macos_keys::modifier_key_codes(modifiers) {
+            if let Ok(event) = CGEvent::new_keyboard_event(source.clone(), code, down) {
+                event.set_flags(flag);
+                post_to_pid(pid, &event);
+            }
         }
+        return Ok(());
     }
-    for (flag, code) in codes {
+
+    let Some(parsed) = crate::keys::parse_chord(chord) else {
+        return Err(Error::invalid(format!("unknown key \"{chord}\"")));
+    };
+    let flags = crate::macos_keys::chord_flags(parsed.modifiers);
+    for (flag, code) in crate::macos_keys::modifier_key_codes(parsed.modifiers) {
         if let Ok(event) = CGEvent::new_keyboard_event(source.clone(), code, down) {
             event.set_flags(flag);
             post_to_pid(pid, &event);
         }
+    }
+    let code = crate::macos_keys::resolve(&parsed)
+        .ok_or_else(|| Error::invalid(format!("no key code for \"{chord}\"")))?;
+    if let Ok(event) = CGEvent::new_keyboard_event(source, code, down) {
+        event.set_flags(flags);
+        post_to_pid(pid, &event);
     }
     Ok(())
 }
@@ -1481,9 +1494,15 @@ pub fn running_apps() -> Vec<AppInfo> {
 
 /// The installed applications, from the standard application directories.
 pub fn installed_apps() -> Vec<AppInfo> {
+    // `/System/Library/CoreServices` is where the system's own apps live: Finder,
+    // Dock, SystemUIServer. Without it, a launch of "Finder" - the most obvious
+    // app anyone would name - reported that no such application exists.
     let roots = [
         "/Applications".to_string(),
+        "/Applications/Utilities".to_string(),
         "/System/Applications".to_string(),
+        "/System/Applications/Utilities".to_string(),
+        "/System/Library/CoreServices".to_string(),
         format!("{}/Applications", home_dir()),
     ];
     let mut result = Vec::new();
@@ -1615,6 +1634,13 @@ pub fn launch_app(identifier: &str, activate: bool) -> Result<AppIdentity, Error
 }
 
 /// Bring an application forward, as a user would by clicking its Dock icon.
+/// Bring an application forward, on explicit request only.
+///
+/// This is the one tool in the product that genuinely changes the foreground app, and
+/// it exists because some targets ignore posted events until they are active. Every
+/// other tool must leave focus alone, so this is deliberately reachable only by name:
+/// `glint_activate` is something the model asks for, never something an action does as
+/// a side effect.
 pub fn activate_app(pid: i32) -> Result<String, Error> {
     use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
     let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) else {

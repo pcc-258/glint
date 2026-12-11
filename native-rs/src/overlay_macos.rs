@@ -27,9 +27,9 @@ use objc2::MainThreadMarker;
 use objc2::AllocAnyThread;
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSApplication,
-    NSApplicationActivationPolicy, NSBackingStoreType, NSColor, NSImage, NSImageView,
-    NSImageScaling, NSModalResponseOK, NSOpenPanel, NSPanel, NSStatusWindowLevel,
-    NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSApplicationActivationPolicy, NSBackingStoreType, NSColor, NSFloatingWindowLevel, NSFont,
+    NSImage, NSImageView, NSImageScaling, NSModalResponseOK, NSOpenPanel, NSPanel,
+    NSStatusWindowLevel, NSTextField, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_foundation::{NSData, NSPoint, NSRect, NSSize, NSString};
 
@@ -333,7 +333,7 @@ impl crate::platform::Overlay for MacOverlay {
         self.state.lock().unwrap().enabled
     }
 
-    fn show_badge(&self, window: &crate::platform::Window, _status: &str) {
+    fn show_badge(&self, window: &crate::platform::Window, status: &str) {
         {
             let mut state = self.state.lock().unwrap();
             let now = std::time::Instant::now();
@@ -344,8 +344,22 @@ impl crate::platform::Overlay for MacOverlay {
             if !state.badges.contains(&window.window_id) {
                 state.badges.push(window.window_id);
             }
+            // `status` is carried to the badge as an argument; OverlayState does not
+            // keep it, because a badge is per window and the text is per call.
         }
+        // Badges need their own panel per window; drawing them is what makes "this
+        // window is being operated" visible, which is the whole point of the badge.
+        // Recording the id alone - what this used to do - left the user with nothing
+        // to see.
         self.request_redraw();
+        let window = window.clone();
+        let status = status.to_string();
+        if self.ready.load(Ordering::SeqCst) {
+            dispatch_main(move || {
+                let Some(mtm) = MainThreadMarker::new() else { return };
+                paint_badge(mtm, &window, &status);
+            });
+        }
     }
 
     fn hide_badges(&self) {
@@ -355,6 +369,12 @@ impl crate::platform::Overlay for MacOverlay {
             state.last_touch.clear();
         }
         self.request_redraw();
+        if self.ready.load(Ordering::SeqCst) {
+            dispatch_main(|| {
+                let Some(mtm) = MainThreadMarker::new() else { return };
+                drop_badges(mtm);
+            });
+        }
     }
 
     fn badge_window_ids(&self) -> Vec<i64> {
@@ -377,16 +397,22 @@ impl crate::platform::Overlay for MacOverlay {
 
 /// Allocate and initialise a borderless floating panel on the main thread.
 fn make_panel(mtm: MainThreadMarker) -> Retained<NSPanel> {
+    make_panel_sized(mtm, NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(64.0, 64.0)))
+}
+
+/// A borderless, non-activating panel of a given size.
+///
+/// One constructor for the pointer and for every badge, so the flags that make these
+/// windows harmless - borderless, non-activating - cannot drift between them.
+fn make_panel_sized(mtm: MainThreadMarker, rect: NSRect) -> Retained<NSPanel> {
     use objc2::msg_send;
     use objc2::runtime::AnyObject;
     use objc2::ClassType;
-    // A panel whose style is borderless and non-activating: it can never become
-    // the key window, which is what keeps focus on the user's app.
     let style = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
     unsafe {
         let allocated: *mut AnyObject = msg_send![NSPanel::class(), alloc];
         let panel: *mut NSPanel = msg_send![allocated,
-            initWithContentRect: NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(64.0, 64.0)),
+            initWithContentRect: rect,
             styleMask: style,
             backing: NSBackingStoreType::Buffered,
             defer: false];
@@ -416,6 +442,137 @@ fn wait_until_active(app: &NSApplication, timeout: std::time::Duration) -> bool 
         }
     }
     app.isActive()
+}
+
+/// Where the badge panels live. One per window, created on demand.
+struct BadgeHandles {
+    panels: std::collections::BTreeMap<i64, Retained<NSPanel>>,
+}
+
+thread_local! {
+    /// Badge panels are AppKit objects, so they belong to the main thread, like the
+    /// pointer panel and for the same reason.
+    static BADGES: RefCell<BadgeHandles> = const {
+        RefCell::new(BadgeHandles { panels: std::collections::BTreeMap::new() })
+    };
+}
+
+/// Height of the badge, and how far inside the window it sits. These are the Swift
+/// badge's numbers, so the indicator looks the way it did before the rewrite.
+const BADGE_HEIGHT: f64 = 22.0;
+const BADGE_INSET: f64 = 8.0;
+
+/// Draw (or refresh) the "being operated" capsule over one window.
+fn paint_badge(mtm: MainThreadMarker, window: &crate::platform::Window, status: &str) {
+    // Width follows the text, so the capsule never clips a label.
+    let text_width = status.chars().count() as f64 * 7.4;
+    let width = (text_width + 48.0).max(96.0);
+
+    BADGES.with(|badges| {
+        let mut badges = badges.borrow_mut();
+        let panel = badges.panels.get(&window.window_id).cloned().unwrap_or_else(|| {
+            let panel = make_panel_sized(mtm, NSRect::new(
+                NSPoint::new(0.0, 0.0),
+                NSSize::new(width, BADGE_HEIGHT),
+            ));
+            // Above the app's own chrome but below menus and alerts, so it can sit on a
+            // title bar without covering anything the human must read.
+            panel.setLevel(NSFloatingWindowLevel);
+            panel.setOpaque(false);
+            panel.setBackgroundColor(Some(&NSColor::clearColor()));
+            // Never takes a click, same promise as the pointer.
+            panel.setIgnoresMouseEvents(true);
+            panel.setHasShadow(false);
+            panel.setCollectionBehavior(
+                NSWindowCollectionBehavior::CanJoinAllSpaces
+                    | NSWindowCollectionBehavior::Stationary
+                    | NSWindowCollectionBehavior::IgnoresCycle,
+            );
+            unsafe { panel.setReleasedWhenClosed(false) };
+            badges.panels.insert(window.window_id, panel.clone());
+            panel
+        });
+
+        // Sit just inside the window's top-left corner, over its title bar.
+        //
+        // The flip is the same one the pointer needs, and it has to be the *same* one:
+        // a window on a display above the primary has a negative top-left y, so
+        // subtracting only the badge height from the anchor put this badge on the wrong
+        // screen entirely. `cocoa_point_for_tg` is the single conversion both use.
+        let (cocoa_x, cocoa_top) = cocoa_point_for_tg(window.x + BADGE_INSET, window.y);
+        // `cocoa_top` is the window's top edge. The badge must sit *below* it by the
+        // inset, so its bottom edge is inset+height down from that top.
+        let frame = NSRect::new(
+            NSPoint::new(cocoa_x, cocoa_top - BADGE_INSET - BADGE_HEIGHT),
+            NSSize::new(width, BADGE_HEIGHT),
+        );
+        panel.setFrame_display(frame, true);
+        panel.setAlphaValue(1.0);
+        panel.orderFrontRegardless();
+
+        // The capsule, then the label on top of it.
+        if let Some(glyph) = badge_glyph(width, BADGE_HEIGHT) {
+            if let Some(image) = image_from_glyph(mtm, &glyph) {
+                let view = NSImageView::imageViewWithImage(&image, mtm);
+                view.setImageScaling(NSImageScaling::ScaleNone);
+                view.setFrame(NSRect::new(NSPoint::new(0.0, 0.0),
+                    NSSize::new(width, BADGE_HEIGHT)));
+                panel.setContentView(Some(&view));
+            }
+        }
+        // The label is a real `NSTextField` so the text is crisp and uses the system's
+        // font: a bitmap label would need a font rasterizer, and the system already has
+        // one that matches the user's settings.
+        let label = NSTextField::labelWithString(&NSString::from_str(status), mtm);
+        label.setFrame(NSRect::new(NSPoint::new(22.0, 3.0),
+            NSSize::new(width - 28.0, BADGE_HEIGHT - 6.0)));
+        label.setFont(Some(&NSFont::boldSystemFontOfSize(11.0)));
+        label.setTextColor(Some(&NSColor::whiteColor()));
+        label.setDrawsBackground(false);
+        label.setBezeled(false);
+        label.setEditable(false);
+        if let Some(content) = panel.contentView() {
+            content.addSubview(&label);
+        }
+    });
+}
+
+/// Drop every badge panel. Used when a scope clears or the pointer is disabled.
+fn drop_badges(mtm: MainThreadMarker) {
+    let _ = mtm;
+    BADGES.with(|badges| {
+        let mut badges = badges.borrow_mut();
+        for (_, panel) in badges.panels.iter() {
+            panel.orderOut(None);
+        }
+        badges.panels.clear();
+    });
+}
+
+fn badge_glyph(width: f64, height: f64) -> Option<crate::cursor::Glyph> {
+    Some(crate::cursor::badge_bitmap(width as u32, height as u32))
+}
+
+/// Turn a rasterized glyph into an `NSImage`, through the same PNG path the pointer
+/// uses so there is one encoder rather than two.
+fn image_from_glyph(mtm: MainThreadMarker, glyph: &crate::cursor::Glyph) -> Option<Retained<NSImage>> {
+    let png = crate::macos::encode_rgba_png(glyph.width, glyph.height, &glyph.pixels)?;
+    let data = NSData::with_bytes(&png);
+    NSImage::initWithData(NSImage::alloc(), &data)
+}
+
+/// Convert a top-left global point into AppKit's bottom-left screen space.
+///
+/// Returns the point with the same *visual* meaning: the y it returns is measured
+/// from the bottom, and drawing something of height `h` at that y makes it hang from
+/// the requested top edge. One function, because the pointer and the badge must
+/// agree: they were fixed independently once already, and the badge landed on a
+/// different display from the window it describes.
+fn cocoa_point_for_tg(x: f64, y: f64) -> (f64, f64) {
+    match appkit_anchor_max_y() {
+        Some(anchor_max_y) => (x, anchor_max_y - y),
+        None => (x, y),
+    }
 }
 
 /// `maxY` of the display that anchors the top-left global coordinate space.
@@ -490,13 +647,10 @@ fn paint_cursor(mtm: MainThreadMarker, state: &Mutex<OverlayState>) {
         // the top edge of the coordinate space every other module speaks.
         let size = theme.width.max(theme.height) * 2.0 + 8.0;
         let origin = theme.origin_for_target(x, y);
-        let top_left_y = origin.1 - 4.0;
-        let cocoa_y = match appkit_anchor_max_y() {
-            Some(anchor_max_y) => anchor_max_y - top_left_y - size,
-            None => top_left_y,
-        };
+        // The panel's own top edge, converted with the shared helper.
+        let (cocoa_x, cocoa_top) = cocoa_point_for_tg(origin.0 - 4.0, origin.1 - 4.0);
         let frame = NSRect::new(
-            NSPoint::new(origin.0 - 4.0, cocoa_y),
+            NSPoint::new(cocoa_x, cocoa_top - size),
             NSSize::new(size, size),
         );
         panel.setFrame_display(frame, true);

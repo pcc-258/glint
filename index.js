@@ -316,6 +316,9 @@ export async function apply(ctx, config = {}) {
       if (args.enabled === undefined) return call('cursor_state', {}, exec)
       return call('cursor_set_enabled', { enabled: args.enabled }, exec)
     },
+    async glint_scope_windows(args, exec) {
+      return call('scope_windows', pick(args, ['query']), exec)
+    },
     async glint_scope(args, exec) {
       const action = String(args.action ?? 'status').toLowerCase()
       if (action === 'status') return call('scope_status', {}, exec)

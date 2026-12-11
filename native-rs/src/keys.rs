@@ -53,6 +53,25 @@ pub enum Key {
     Character(char),
 }
 
+/// A bare modifier name, which `hold_key` needs and a chord parser naturally rejects.
+///
+/// `"shift"` is not a key to *press and release*; it is a key to hold. `parse_chord`
+/// rightly treats it as an unknown key name (`shift` alone is not a chord), so
+/// `hold_key` asks for it separately rather than teaching the chord grammar a special
+/// case that every other caller would then have to know about.
+pub fn parse_modifier_hold(name: &str) -> Option<Modifiers> {
+    let mut modifiers = Modifiers::default();
+    match name.trim().to_ascii_lowercase().as_str() {
+        "cmd" | "command" | "meta" | "super" => modifiers.command = true,
+        "shift" => modifiers.shift = true,
+        "alt" | "option" | "opt" => modifiers.option = true,
+        "ctrl" | "control" => modifiers.control = true,
+        "fn" | "function" => modifiers.function = true,
+        _ => return None,
+    }
+    Some(modifiers)
+}
+
 /// Parse `cmd+shift+t`, `return`, `f5`, or a single character.
 pub fn parse_chord(chord: &str) -> Option<Chord> {
     let parts: Vec<String> = chord
