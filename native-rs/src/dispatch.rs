@@ -48,10 +48,33 @@ pub fn dispatch(line: &str) -> String {
 
     let id = request.id.clone();
     let params = Params::new(request.params);
+
+    // One action at a time.
+    //
+    // Connections are served concurrently so a second client is not starved, but the
+    // actions themselves must not interleave: "click then type" is a sequence the model
+    // relies on, and two threads posting events into the same window at once can
+    // deliver them in an order neither caller asked for. The Swift helper had exactly
+    // this gate (`SerialGate`); it was lost in the port, and its absence only shows up
+    // under concurrency - which is why it is a lock rather than a comment.
+    //
+    // A poisoned lock means a previous handler panicked. The work it was doing is
+    // already suspect, but refusing every later call would brick the helper, so the
+    // poison is recovered and the run continues.
+    let gate = action_gate();
+    let _guard = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+
     match run(&request.method, &params) {
         Ok(value) => crate::protocol::response_line(&id, Ok(value)),
         Err(error) => crate::protocol::response_line(&id, Err(error)),
     }
+}
+
+/// The gate every request passes through.
+fn action_gate() -> &'static std::sync::Mutex<()> {
+    use std::sync::OnceLock;
+    static GATE: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+    GATE.get_or_init(|| std::sync::Mutex::new(()))
 }
 
 fn run(method: &str, params: &Params) -> Result<Value, Error> {
