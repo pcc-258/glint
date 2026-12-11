@@ -287,12 +287,23 @@ impl crate::platform::Overlay for MacOverlay {
             let mut state = self.state.lock().unwrap();
             state.x = x;
             state.y = y;
-            // Moving the pointer is an action, so the glyph joins it. Only an explicit
-            // `glint_cursor enabled=false` keeps it hidden afterwards.
             state.enabled = true;
         }
+        // A visible pointer is an active action; the idle timer hides it again.
+        CURSOR_LAST_TOUCH.with(|slot| *slot.borrow_mut() = Some(std::time::Instant::now()));
         self.request_redraw();
+        if self.ready.load(Ordering::SeqCst) {
+            let this: &'static MacOverlay = unsafe { &*(self as *const MacOverlay) };
+            dispatch_main(move || {
+                if let Some(mtm) = MainThreadMarker::new() {
+                    ensure_idle_timer(mtm);
+                }
+                let _ = this;
+            });
+        }
     }
+
+
 
     fn animate_to(&self, x: f64, y: f64, duration_ms: u64, button: MouseButton) {
         let _ = button;
@@ -447,13 +458,23 @@ fn wait_until_active(app: &NSApplication, timeout: std::time::Duration) -> bool 
 /// Where the badge panels live. One per window, created on demand.
 struct BadgeHandles {
     panels: std::collections::BTreeMap<i64, Retained<NSPanel>>,
+    /// When each badge was last refreshed, so the idle timer knows what to hide.
+    last_touch: Vec<(i64, std::time::Instant)>,
+}
+
+thread_local! {
+    /// When the pointer was last moved, for the same idle rule.
+    static CURSOR_LAST_TOUCH: RefCell<Option<std::time::Instant>> = const { RefCell::new(None) };
 }
 
 thread_local! {
     /// Badge panels are AppKit objects, so they belong to the main thread, like the
     /// pointer panel and for the same reason.
     static BADGES: RefCell<BadgeHandles> = const {
-        RefCell::new(BadgeHandles { panels: std::collections::BTreeMap::new() })
+        RefCell::new(BadgeHandles {
+            panels: std::collections::BTreeMap::new(),
+            last_touch: Vec::new(),
+        })
     };
 }
 
@@ -492,6 +513,14 @@ fn paint_badge(mtm: MainThreadMarker, window: &crate::platform::Window, status: 
             badges.panels.insert(window.window_id, panel.clone());
             panel
         });
+        // Record the touch, and start the timer that will hide it again.
+        let now = std::time::Instant::now();
+        match badges.last_touch.iter_mut().find(|(id, _)| *id == window.window_id) {
+            Some((_, stamp)) => *stamp = now,
+            None => badges.last_touch.push((window.window_id, now)),
+        }
+        drop(badges);
+        ensure_idle_timer(mtm);
 
         // Sit just inside the window's top-left corner, over its title bar.
         //
@@ -537,6 +566,94 @@ fn paint_badge(mtm: MainThreadMarker, window: &crate::platform::Window, status: 
     });
 }
 
+/// How long a badge or the pointer stays on screen after the last action.
+///
+/// Without this, both stayed forever: the panel is an `NSPanel`, and nothing ever
+/// ordered it out. A user who walked away came back to a capsule announcing that
+/// something was "still moving" long after it had stopped.
+const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// Keep the idle check running until nothing is visible.
+///
+/// `NSTimer` with a block was the first attempt and it crashed: the block-timer
+/// initialiser is not a selector `msg_send!` can call correctly, so AppKit threw
+/// `doesNotRecognizeSelector` and the process aborted. A `dispatch_after` chain needs
+/// no Objective-C block at all, and a 0.5s cadence is plenty for a UI timeout.
+fn ensure_idle_timer(_mtm: MainThreadMarker) {
+    IDLE_SCHEDULED.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if *slot {
+            return;
+        }
+        *slot = true;
+    });
+    schedule_idle_tick();
+}
+
+fn schedule_idle_tick() {
+    dispatch_main_after(0.5, || {
+        idle_tick();
+        // Continue only while something is still on screen; otherwise the chain
+        // ends and an idle helper does nothing at all.
+        let visible = BADGES.with(|b| !b.borrow().panels.is_empty())
+            || CURSOR_LAST_TOUCH.with(|slot| slot.borrow().is_some());
+        if visible {
+            schedule_idle_tick();
+        } else {
+            IDLE_SCHEDULED.with(|slot| *slot.borrow_mut() = false);
+        }
+    });
+}
+
+/// Stop the idle chain once nothing is visible.
+fn stop_idle_timer() {
+    IDLE_SCHEDULED.with(|slot| *slot.borrow_mut() = false);
+}
+
+thread_local! {
+    static IDLE_SCHEDULED: RefCell<bool> = const { RefCell::new(false) };
+}
+
+/// One tick: hide badges and the pointer that have not been touched recently.
+fn idle_tick() {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    // Badges: anything past the timeout is ordered out and forgotten.
+    BADGES.with(|badges| {
+        let mut badges = badges.borrow_mut();
+        let now = std::time::Instant::now();
+        let stale: Vec<i64> = badges
+            .last_touch
+            .iter()
+            .filter(|(_, stamp)| now.duration_since(*stamp) >= IDLE_TIMEOUT)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in stale {
+            if let Some(panel) = badges.panels.remove(&id) {
+                panel.orderOut(None);
+            }
+            badges.last_touch.retain(|(candidate, _)| candidate != &id);
+        }
+    });
+    // The pointer: same rule, so a glyph never sits on screen describing an action
+    // that finished a while ago.
+    let cursor_idle = CURSOR_LAST_TOUCH.with(|slot| {
+        let touched = *slot.borrow();
+        touched.map(|t| t.elapsed() >= IDLE_TIMEOUT).unwrap_or(false)
+    });
+    if cursor_idle {
+        if let Some(panel) = cursor_panel() {
+            panel.orderOut(None);
+        }
+        CURSOR_LAST_TOUCH.with(|slot| *slot.borrow_mut() = None);
+        // Nothing left to watch.
+        let any_badge = BADGES.with(|b| !b.borrow().panels.is_empty());
+        if !any_badge {
+            stop_idle_timer();
+        }
+    }
+    let _ = mtm;
+}
+
 /// Drop every badge panel. Used when a scope clears or the pointer is disabled.
 fn drop_badges(mtm: MainThreadMarker) {
     let _ = mtm;
@@ -549,13 +666,18 @@ fn drop_badges(mtm: MainThreadMarker) {
     });
 }
 
+/// The pointer panel, if it has been created.
+fn cursor_panel() -> Option<Retained<NSPanel>> {
+    OBJECTS.with(|objects| objects.borrow().cursor.clone())
+}
+
 fn badge_glyph(width: f64, height: f64) -> Option<crate::cursor::Glyph> {
     Some(crate::cursor::badge_bitmap(width as u32, height as u32))
 }
 
 /// Turn a rasterized glyph into an `NSImage`, through the same PNG path the pointer
 /// uses so there is one encoder rather than two.
-fn image_from_glyph(mtm: MainThreadMarker, glyph: &crate::cursor::Glyph) -> Option<Retained<NSImage>> {
+fn image_from_glyph(_mtm: MainThreadMarker, glyph: &crate::cursor::Glyph) -> Option<Retained<NSImage>> {
     let png = crate::macos::encode_rgba_png(glyph.width, glyph.height, &glyph.pixels)?;
     let data = NSData::with_bytes(&png);
     NSImage::initWithData(NSImage::alloc(), &data)
@@ -756,6 +878,36 @@ pub fn init_app() {
     // platform is told the UI thread is up.
     if let Some(state) = crate::state::try_state() {
         state.platform.mark_ui_ready();
+    }
+}
+
+/// Run a closure on the main queue after a delay.
+///
+/// Same trampoline as `dispatch_main`, with a delay instead of an immediate enqueue.
+/// Used for the idle chain, which must not block and must not hold a run-loop timer.
+fn dispatch_main_after(seconds: f64, body: impl FnOnce() + Send + 'static) {
+    use std::os::raw::c_void;
+
+    extern "C" fn trampoline(context: *mut c_void) {
+        let body: Box<Box<dyn FnOnce() + Send>> = unsafe { Box::from_raw(context as *mut _) };
+        body();
+    }
+
+    let boxed: Box<Box<dyn FnOnce() + Send>> = Box::new(Box::new(body));
+    unsafe {
+        extern "C" {
+            fn dispatch_time(when: u64, delta: i64) -> u64;
+            fn dispatch_after_f(when: u64, queue: *mut c_void, context: *mut c_void, work: usize);
+            static _dispatch_main_q: c_void;
+        }
+        // DISPATCH_TIME_NOW is 0; the delta is in nanoseconds.
+        let when = dispatch_time(0, (seconds * 1_000_000_000.0) as i64);
+        dispatch_after_f(
+            when,
+            std::ptr::addr_of!(_dispatch_main_q) as *mut c_void,
+            Box::into_raw(boxed) as *mut c_void,
+            trampoline as *const () as usize,
+        );
     }
 }
 
