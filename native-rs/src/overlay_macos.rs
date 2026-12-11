@@ -84,8 +84,7 @@ impl Default for MacOverlay {
 
 impl MacOverlay {
     pub fn new() -> Self {
-        MacOverlay {
-            state: Arc::new(Mutex::new(OverlayState {
+        let state = Arc::new(Mutex::new(OverlayState {
                 x: 0.0,
                 y: 0.0,
                 // Hidden until an action asks for the pointer. A helper that is merely
@@ -95,7 +94,10 @@ impl MacOverlay {
                 theme: CursorTheme::builtin(CursorKind::Arrow, 1.0),
                 badges: Vec::new(),
                 last_touch: Vec::new(),
-            })),
+            }));
+        let _ = OVERLAY_STATE.set(Arc::clone(&state));
+        MacOverlay {
+            state,
             ready: AtomicBool::new(false),
         }
     }
@@ -290,7 +292,7 @@ impl crate::platform::Overlay for MacOverlay {
             state.enabled = true;
         }
         // A visible pointer is an active action; the idle timer hides it again.
-        CURSOR_LAST_TOUCH.with(|slot| *slot.borrow_mut() = Some(std::time::Instant::now()));
+        touch_cursor();
         self.request_redraw();
         if self.ready.load(Ordering::SeqCst) {
             let this: &'static MacOverlay = unsafe { &*(self as *const MacOverlay) };
@@ -462,9 +464,44 @@ struct BadgeHandles {
     last_touch: Vec<(i64, std::time::Instant)>,
 }
 
-thread_local! {
-    /// When the pointer was last moved, for the same idle rule.
-    static CURSOR_LAST_TOUCH: RefCell<Option<std::time::Instant>> = const { RefCell::new(None) };
+/// When the pointer was last moved, in nanoseconds since the process started.
+///
+/// Process-global, not `thread_local`: `set_position` is called from the socket
+/// thread while the idle check runs on the main queue. A thread_local was a *different
+/// variable* on each side, so the main thread always saw `None` and concluded the
+/// pointer had never been touched - which is why the glyph stayed on screen forever.
+static CURSOR_LAST_TOUCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Monotonic milliseconds since first use, so a timestamp can be an atomic.
+fn now_ms() -> u64 {
+    use std::sync::OnceLock;
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    let start = START.get_or_init(std::time::Instant::now);
+    start.elapsed().as_millis() as u64
+}
+
+fn touch_cursor() {
+    CURSOR_LAST_TOUCH.store(now_ms().max(1), std::sync::atomic::Ordering::SeqCst);
+}
+
+fn cursor_idle_for() -> Option<u64> {
+    let touched = CURSOR_LAST_TOUCH.load(std::sync::atomic::Ordering::SeqCst);
+    if touched == 0 {
+        return None;
+    }
+    Some(now_ms().saturating_sub(touched))
+}
+
+/// The live overlay's state, so the idle tick can turn the pointer off.
+///
+/// A `OnceLock` because there is exactly one overlay per process, and the idle tick
+/// runs on the main thread where the overlay object itself is not in scope. It holds
+/// an `Arc` rather than a pointer so the state cannot outlive its owner.
+static OVERLAY_STATE: std::sync::OnceLock<Arc<Mutex<OverlayState>>> = std::sync::OnceLock::new();
+
+/// The overlay state, if an overlay exists yet.
+fn state_ref() -> Option<Arc<Mutex<OverlayState>>> {
+    OVERLAY_STATE.get().cloned()
 }
 
 thread_local! {
@@ -580,13 +617,10 @@ const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 /// `doesNotRecognizeSelector` and the process aborted. A `dispatch_after` chain needs
 /// no Objective-C block at all, and a 0.5s cadence is plenty for a UI timeout.
 fn ensure_idle_timer(_mtm: MainThreadMarker) {
-    IDLE_SCHEDULED.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        if *slot {
-            return;
-        }
-        *slot = true;
-    });
+    use std::sync::atomic::Ordering;
+    if IDLE_SCHEDULED.swap(true, Ordering::SeqCst) {
+        return;
+    }
     schedule_idle_tick();
 }
 
@@ -596,23 +630,23 @@ fn schedule_idle_tick() {
         // Continue only while something is still on screen; otherwise the chain
         // ends and an idle helper does nothing at all.
         let visible = BADGES.with(|b| !b.borrow().panels.is_empty())
-            || CURSOR_LAST_TOUCH.with(|slot| slot.borrow().is_some());
+            || cursor_idle_for().is_some();
         if visible {
             schedule_idle_tick();
         } else {
-            IDLE_SCHEDULED.with(|slot| *slot.borrow_mut() = false);
+            IDLE_SCHEDULED.store(false, std::sync::atomic::Ordering::SeqCst);
         }
     });
 }
 
 /// Stop the idle chain once nothing is visible.
 fn stop_idle_timer() {
-    IDLE_SCHEDULED.with(|slot| *slot.borrow_mut() = false);
+    IDLE_SCHEDULED.store(false, std::sync::atomic::Ordering::SeqCst);
 }
 
-thread_local! {
-    static IDLE_SCHEDULED: RefCell<bool> = const { RefCell::new(false) };
-}
+/// Whether an idle chain is already running. Global for the same reason as the
+/// touch stamp: it is set from whichever thread scheduled it and read on the main queue.
+static IDLE_SCHEDULED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// One tick: hide badges and the pointer that have not been touched recently.
 fn idle_tick() {
@@ -636,15 +670,20 @@ fn idle_tick() {
     });
     // The pointer: same rule, so a glyph never sits on screen describing an action
     // that finished a while ago.
-    let cursor_idle = CURSOR_LAST_TOUCH.with(|slot| {
-        let touched = *slot.borrow();
-        touched.map(|t| t.elapsed() >= IDLE_TIMEOUT).unwrap_or(false)
-    });
+    let cursor_idle = cursor_idle_for()
+        .map(|ms| ms >= IDLE_TIMEOUT.as_millis() as u64)
+        .unwrap_or(false);
     if cursor_idle {
         if let Some(panel) = cursor_panel() {
             panel.orderOut(None);
         }
-        CURSOR_LAST_TOUCH.with(|slot| *slot.borrow_mut() = None);
+        CURSOR_LAST_TOUCH.store(0, std::sync::atomic::Ordering::SeqCst);
+        // Clearing the touch stamp is not enough on its own: `paint_cursor` shows the
+        // panel whenever `enabled` is true, so the next redraw brought the glyph
+        // straight back and it never stayed hidden. The flag is what has to fall.
+        if let Some(state) = state_ref() {
+            state.lock().unwrap().enabled = false;
+        }
         // Nothing left to watch.
         let any_badge = BADGES.with(|b| !b.borrow().panels.is_empty());
         if !any_badge {
@@ -780,6 +819,8 @@ fn paint_cursor(mtm: MainThreadMarker, state: &Mutex<OverlayState>) {
         // Visible only when enabled *and* moved to a real place. An untouched solver
         // position means no action has ever asked for the pointer, so there is nothing
         // to show.
+        // `enabled` alone is not enough: an enabled pointer that has no position is
+        // the notional origin, and drawing there is the corner bug over again.
         let has_moved = x != 0.0 || y != 0.0;
         if enabled && has_moved {
             panel.setAlphaValue(1.0);
@@ -917,6 +958,7 @@ fn dispatch_main_after(seconds: f64, body: impl FnOnce() + Send + 'static) {
 /// Objective-C block has to be constructed for a plain Rust closure.
 fn dispatch_main(body: impl FnOnce() + Send + 'static) {
     use std::os::raw::c_void;
+
 
     /// The boxed closure, leaked into the context pointer and reclaimed by the
     /// callback.
