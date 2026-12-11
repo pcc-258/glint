@@ -65,7 +65,27 @@ if (dryRun) {
 
 copyFileSync(packagePath, `${packagePath}.bak-${stamp}`)
 writeFileSync(packagePath, next)
+
+// A dependency without a bundle entry is invisible to DSH: the package is on disk
+// and never mounted, so the tools do not exist and the model reaches for some other
+// way to read a window - which is exactly how a host ends up bypassing this plugin
+// instead of being constrained by it. Checking after the write is what turns that
+// silent no-op into a loud one.
+const written = JSON.parse(readFileSync(packagePath, 'utf8'))
+const mounted = (written.dsh?.profile?.bundles) ?? []
+const isMounted = mounted.includes(PLUGIN_NAME)
+
 console.log(`\nWrote ${packagePath} (backup: package.json.bak-${stamp})`)
+if (!isMounted) {
+  console.error(`\n${PLUGIN_NAME} is a dependency but is NOT in dsh.profile.bundles,`)
+  console.error('so DSH will not load it. Add it to the bundles list and restart.')
+  process.exit(1)
+}
+console.log(`  mounted: ${PLUGIN_NAME}`)
+if (mounted.length > 0) {
+  const others = mounted.filter((b) => b !== PLUGIN_NAME)
+  console.log(`  alongside ${others.length} other bundle(s): ${others.join(', ') || '(none)'}`)
+}
 console.log('Restart DeepSeek Harness to mount the plugin.')
 
 function profilePath() {
