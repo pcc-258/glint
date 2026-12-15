@@ -23,6 +23,12 @@ pub struct Snapshot {
     pub window_height: f64,
     pub elements: Vec<Element>,
     pub truncated: bool,
+    /// The element list of the snapshot this one replaced for the same window.
+    ///
+    /// Kept so the next read can be rendered as a diff against it, which is what
+    /// keeps a model's context small when a window only changes a line or two.
+    /// `None` on the first read of a window.
+    pub previous: Option<Vec<Element>>,
 }
 
 impl Snapshot {
@@ -61,18 +67,25 @@ impl SnapshotStore {
     }
 
     /// Store a snapshot, invalidating whatever tree was held for that window.
-    pub fn put(&self, snapshot: Snapshot) {
+    ///
+    /// Returns the elements of the snapshot it replaced, so the caller can render a
+    /// diff. Also leaves only the latest snapshot per window alive: an older tree is
+    /// exactly what makes a token point at a control that has moved.
+    pub fn put(&self, snapshot: Snapshot) -> Option<Vec<Element>> {
         let mut state = self.state.lock().unwrap();
         let key = (snapshot.pid, snapshot.window_id);
         let mut invalidated = Vec::new();
+        let mut replaced = None;
         if let Some(previous) = state.by_window.get(&key) {
-            let previous = previous.id.clone();
-            invalidated.push(previous.clone());
-            state.by_id.remove(&previous);
+            let previous_id = previous.id.clone();
+            invalidated.push(previous_id.clone());
+            replaced = Some(previous.elements.clone());
+            state.by_id.remove(&previous_id);
         }
         state.by_id.insert(snapshot.id.clone(), snapshot.clone());
         state.by_window.insert(key, snapshot);
         state.last_invalidated = invalidated;
+        replaced
     }
 
     pub fn last_invalidated(&self) -> Vec<String> {
@@ -158,6 +171,7 @@ mod tests {
             window_height: 100.0,
             elements: (0..count).map(element).collect(),
             truncated: false,
+            previous: None,
         }
     }
 
@@ -172,10 +186,11 @@ mod tests {
     #[test]
     fn a_new_snapshot_invalidates_the_old_tokens() {
         let store = SnapshotStore::new();
-        store.put(snapshot("s000001", 7, 42, 3));
+        assert!(store.put(snapshot("s000001", 7, 42, 3)).is_none());
         assert!(store.resolve("s000001:2", Some(7), Some(42)).is_some());
 
-        store.put(snapshot("s000002", 7, 42, 3));
+        let replaced = store.put(snapshot("s000002", 7, 42, 3));
+        assert!(replaced.is_some(), "the previous elements come back for diffing");
         assert_eq!(store.last_invalidated(), vec!["s000001".to_string()]);
         assert!(store.resolve("s000001:2", None, None).is_none());
         assert!(store.resolve("s000002:2", Some(7), Some(42)).is_some());

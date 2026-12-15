@@ -216,6 +216,25 @@ pub trait Platform {
         true
     }
 
+    /// Seconds since any *physical* input, or `None` when the platform cannot say.
+    ///
+    /// This is how the helper notices the user has taken the keyboard or mouse back.
+    /// It must not be driven by events the helper itself posts: the point is to tell a
+    /// human apart from the agent. On macOS that means reading the combined-session
+    /// idle clock, which `CGEventPostToPid` does not disturb.
+    fn seconds_since_user_input(&self) -> Option<f64> {
+        None
+    }
+
+    /// True while the system says a password field has secure input.
+    ///
+    /// Injecting text or keys into a secure input context is both useless and a
+    /// reason never to try: whatever the agent typed would go to a credential field
+    /// it never saw. The helper refuses instead.
+    fn secure_input_active(&self) -> bool {
+        false
+    }
+
     /// True when input can reach a background window without moving the pointer.
     ///
     /// This is the project's defining constraint. A platform that cannot do it must
@@ -242,6 +261,14 @@ pub trait Platform {
     /// Write text into an element through the accessibility API, which is instant
     /// and unicode-safe compared with synthesized key events.
     fn insert_text(&self, window_id: i64, element_index: usize, text: &str) -> Result<bool, Error>;
+    /// Scroll an element into view before acting on it, if the platform can.
+    ///
+    /// An element that is in the accessibility tree can still be outside its
+    /// scroll container; clicking its geometry then hits the wrong thing or
+    /// nothing. Returns whether a scroll was performed.
+    fn scroll_to_visible(&self, _window_id: i64, _element_index: usize) -> Result<bool, Error> {
+        Ok(false)
+    }
 
     // ---- input ----
 

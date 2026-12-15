@@ -85,6 +85,7 @@ extern "C" {
     fn AXValueGetValue(value: CFTypeRef, kind: u32, out: *mut c_void) -> bool;
     fn CGPreflightScreenCaptureAccess() -> bool;
     fn AXIsProcessTrustedWithOptions(options: *const c_void) -> bool;
+    fn CGEventSourceSecondsSinceLastEventType(state: i32, event_type: u32) -> f64;
     fn _AXUIElementGetWindow(element: AXUIElementRef, out: *mut u32) -> AXError;
     fn CGEventPostToPid(pid: i32, event: *mut c_void);
     fn CGEventSetLocation(event: *mut c_void, point: CGPoint);
@@ -100,6 +101,12 @@ extern "C" {
     fn CGImageGetHeight(image: *mut c_void) -> i32;
     fn CGGetActiveDisplayList(max: u32, displays: *mut u32, count: *mut u32) -> i32;
     fn CGDisplayBounds(display: u32) -> CGRectNull;
+}
+
+#[link(name = "Carbon", kind = "framework")]
+extern "C" {
+    // Carbon, not ApplicationServices: the symbol lives in HIToolbox.
+    fn IsSecureEventInputEnabled() -> bool;
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -1355,6 +1362,21 @@ pub fn hold_key(pid: i32, chord: &str, down: bool) -> Result<(), Error> {
 ///
 /// Returns `false` when the API refuses, which the caller turns into synthesized
 /// key events rather than a failure: some apps accept only one of the two paths.
+/// Ask the element to scroll itself into view (`AXScrollToVisible`).
+///
+/// An element can be in the accessibility tree while sitting outside its scroll
+/// container. Clicking its stored frame would then miss it. The action is cheap
+/// and the platform ignores it for elements that are already visible.
+pub fn scroll_to_visible(pid: i32, window_id: i64, index: usize) -> Result<bool, Error> {
+    let Some(node) = resolve_node(pid, window_id, index) else {
+        return Ok(false);
+    };
+    let name = AttrName::new("AXScrollToVisible");
+    let status = unsafe { AXUIElementPerformAction(node, name.0) };
+    unsafe { CFRelease(node) };
+    Ok(status == AX_ERROR_SUCCESS)
+}
+
 pub fn insert_text(pid: i32, window_id: i64, index: usize, text: &str) -> Result<bool, Error> {
     let Some(node) = resolve_node(pid, window_id, index) else {
         return Err(Error::not_found(format!(
@@ -1712,6 +1734,35 @@ impl crate::platform::Platform for MacPlatform {
         self.overlay.is_ready()
     }
 
+    /// Seconds since the last *physical* input event.
+    ///
+    /// The combined-session clock is the right one: `CGEventPostToPid` does not
+    /// disturb it (measured: it stayed at ~866s across repeated posts), while the
+    /// HID clock is reset by posted events and would report constant activity from
+    /// the helper's own actions. The point is to notice a human, not ourselves.
+    fn seconds_since_user_input(&self) -> Option<f64> {
+        unsafe {
+            let seconds = CGEventSourceSecondsSinceLastEventType(
+                /* kCGEventSourceStateCombinedSessionState */ 0,
+                /* kCGAnyInputEventType */ 0xFFFF_FFFF,
+            );
+            if seconds.is_finite() && seconds >= 0.0 {
+                Some(seconds)
+            } else {
+                None
+            }
+        }
+    }
+
+    /// True while the system reports secure keyboard input.
+    ///
+    /// That flag is set when a password field has focus. Text or keys injected now
+    /// would go straight into a credential field, which is exactly where an agent
+    /// must not type. The tools refuse rather than trying.
+    fn secure_input_active(&self) -> bool {
+        unsafe { IsSecureEventInputEnabled() }
+    }
+
     /// `CGEventPostToPid` delivers into the target process's own event stream, so
     /// the pointer never moves and focus never changes.
     fn supports_background_input(&self) -> bool { true }
@@ -1802,6 +1853,13 @@ impl crate::platform::Platform for MacPlatform {
             return Err(Error::not_found(format!("window {window_id} is gone")));
         };
         insert_text(window.pid, window_id, element_index, text)
+    }
+
+    fn scroll_to_visible(&self, window_id: i64, element_index: usize) -> Result<bool, Error> {
+        let Some(window) = find_window_by_id(window_id) else {
+            return Err(Error::not_found(format!("window {window_id} is gone")));
+        };
+        scroll_to_visible(window.pid, window_id, element_index)
     }
 
     fn move_pointer(&self, pid: i32, x: f64, y: f64) -> Result<(), Error> {

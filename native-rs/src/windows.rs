@@ -300,6 +300,33 @@ impl crate::platform::Platform for WindowsPlatform {
         self.overlay.is_ready()
     }
 
+    /// Seconds since the last *physical* input, via `GetLastInputInfo`.
+    ///
+    /// `PostMessage` does not touch the input queue, so this reflects the user and
+    /// not the helper — the same property the macOS combined-session clock has.
+    fn seconds_since_user_input(&self) -> Option<f64> {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+        use windows::Win32::System::SystemInformation::GetTickCount;
+        unsafe {
+            let mut info = LASTINPUTINFO {
+                cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+                dwTime: 0,
+            };
+            if !GetLastInputInfo(&mut info).as_bool() {
+                return None;
+            }
+            let now = GetTickCount();
+            let elapsed_ms = now.wrapping_sub(info.dwTime) as f64;
+            Some(elapsed_ms / 1000.0)
+        }
+    }
+
+    /// Windows has no system-wide "secure input" flag the way macOS does; whether
+    /// a field is a password box is the target application's own knowledge.
+    fn secure_input_active(&self) -> bool {
+        false
+    }
+
     /// `PostMessage` queues into the target's own procedure, so the pointer and the
     /// foreground window are untouched. This is the whole reason Windows is in
     /// scope.

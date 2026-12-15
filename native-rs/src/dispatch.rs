@@ -70,11 +70,80 @@ pub fn dispatch(line: &str) -> String {
     }
 }
 
+/// Pure decision for the preemption gate: given the previous and current idle
+/// time, did fresh physical input happen between the two? Separated because the
+/// real clock cannot be driven from a test.
+pub fn user_preempted(previous_idle: Option<f64>, current_idle: f64, recent: f64) -> bool {
+    match previous_idle {
+        Some(previous) => current_idle + 0.05 < previous && current_idle < recent,
+        None => false,
+    }
+}
+
 /// The gate every request passes through.
 fn action_gate() -> &'static std::sync::Mutex<()> {
     use std::sync::OnceLock;
     static GATE: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
     GATE.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+/// The last idle-time reading the helper acted under, as an event counter.
+///
+/// Every mutating action records `seconds_since_user_input()` before it acts. If
+/// the *next* action sees that number go **down**, a human typed or moved the
+/// mouse in between, which means the coordinates the model computed from the old
+/// screenshot may now point somewhere else. Rather than keep clicking a desktop
+/// that moved underneath it, the helper refuses and tells the model to re-observe.
+///
+/// This is the "physical input preemption" idea from the Skydive write-up, applied
+/// to a single-process helper: no EventTap is needed, because the idle clock is a
+/// monotonic count of physical input and it is enough to see it reset.
+fn user_input_gate() -> &'static std::sync::Mutex<Option<f64>> {
+    use std::sync::OnceLock;
+    static GATE: OnceLock<std::sync::Mutex<Option<f64>>> = OnceLock::new();
+    GATE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// How recently a user input counts as "the desktop just moved".
+///
+/// A user who typed within this window while the agent was thinking means the
+/// screen the model is reasoning about is stale. Two seconds is long enough to
+/// catch a human taking over and short enough not to fire from a stray touch
+/// minutes ago.
+const USER_TAKEOVER_SECONDS: f64 = 2.0;
+
+/// If a human has taken the input device since the agent last acted, refuse.
+fn guard_against_user_preemption() -> Result<(), Error> {
+    let Some(now) = state().platform.seconds_since_user_input() else {
+        return Ok(());
+    };
+    let mut last = user_input_gate().lock().unwrap();
+    if let Some(previous) = *last {
+        // Idle time going *down* means fresh physical input happened between calls.
+        if user_preempted(Some(previous), now, USER_TAKEOVER_SECONDS) {
+            *last = Some(now);
+            return Err(Error::new(
+                "USER_PREEMPTED",
+                "the user just used the keyboard or mouse, so the desktop may have \
+                 moved since the last observation; re-read the window and recompute \
+                 the target before acting again",
+            ));
+        }
+    }
+    *last = Some(now);
+    Ok(())
+}
+
+/// Refuse to type into a password field.
+fn guard_against_secure_input() -> Result<(), Error> {
+    if state().platform.secure_input_active() {
+        return Err(Error::new(
+            "SECURE_INPUT_ACTIVE",
+            "a password field has secure input focus; refusing to type or send keys \
+             into a credential field the agent cannot see",
+        ));
+    }
+    Ok(())
 }
 
 fn run(method: &str, params: &Params) -> Result<Value, Error> {
@@ -289,6 +358,14 @@ fn base64(bytes: &[u8]) -> String {
     out
 }
 
+/// A cheap fingerprint of an element list, for detecting that the tree settled.
+fn element_signature(elements: &[crate::platform::Element]) -> Vec<String> {
+    elements
+        .iter()
+        .map(|e| format!("{}\u{1f}{}\u{1f}{}\u{1f}{}", e.index, e.role, e.label, e.value))
+        .collect()
+}
+
 // ---- observation ------------------------------------------------------------
 
 fn request_permissions(params: &Params) -> Result<Value, Error> {
@@ -390,6 +467,26 @@ fn snapshot(params: &Params) -> Result<Value, Error> {
     let query = params.string("query");
 
     let mut elements = state().platform.accessibility(window_id, max_elements, max_depth)?;
+    // Optional settle: after an action the UI may still be animating or loading.
+    // `settle_ms` asks the helper to keep re-reading until the tree stops changing
+    // (or the budget runs out), so the model gets the settled state instead of
+    // adding its own sleep. This is the "settle & observe" step from the write-ups.
+    let settle_ms = params.int("settle_ms").unwrap_or(0).clamp(0, 5000) as u64;
+    if settle_ms > 0 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(settle_ms);
+        let mut last_signature = element_signature(&elements);
+        while std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            let next = state().platform.accessibility(window_id, max_elements, max_depth)?;
+            let signature = element_signature(&next);
+            if signature == last_signature {
+                elements = next;
+                break;
+            }
+            last_signature = signature;
+            elements = next;
+        }
+    }
     let truncated = elements.len() >= max_elements;
     if let Some(query) = query.as_deref() {
         if !query.is_empty() {
@@ -417,8 +514,12 @@ fn snapshot(params: &Params) -> Result<Value, Error> {
         window_height: window.height,
         elements,
         truncated,
+        previous: None,
     };
-    state().snapshots.put(snapshot.clone());
+    // What the previous read of this window looked like, if there was one and it
+    // was not filtered by a query (a filtered tree is not comparable to an
+    // unfiltered one).
+    let replaced = state().snapshots.put(snapshot.clone());
 
     let mut result = serde_json::json!({
         "snapshot_id": id,
@@ -435,9 +536,24 @@ fn snapshot(params: &Params) -> Result<Value, Error> {
     });
 
     let format = params.string("tree_format").unwrap_or_else(|| "markdown".into()).to_lowercase();
+    // `since_previous` is on by default for markdown: re-reading a window that only
+    // changed one line should not cost the whole tree again. The caller can pass
+    // since_previous=false to force the full tree, and a first read is always full.
+    let since_previous = params.bool("since_previous").unwrap_or(true);
+    let unfiltered = query.as_deref().map(|q| q.is_empty()).unwrap_or(true);
+    let diff = if format == "markdown" && since_previous && unfiltered {
+        replaced.as_deref().and_then(|previous| render::render_diff(previous, &snapshot))
+    } else {
+        None
+    };
     if format == "markdown" || format == "both" {
-        result["tree_markdown"] =
-            serde_json::json!(render::render_markdown(&snapshot, query.as_deref()));
+        result["tree_markdown"] = match &diff {
+            Some(diff_text) => serde_json::json!(diff_text),
+            None => serde_json::json!(render::render_markdown(&snapshot, query.as_deref())),
+        };
+    }
+    if diff.is_some() {
+        result["tree_is_diff"] = serde_json::json!(true);
     }
     if format == "elements" || format == "both" {
         result["elements"] = serde_json::json!(render::render_elements(&snapshot));
@@ -535,6 +651,7 @@ fn click(method: &str, params: &Params) -> Result<Value, Error> {
     let window = require_window(window_id)?;
     state().scopes.assert_allows_window(&window, "this action")?;
     authorize(window.pid, "点击")?;
+    guard_against_user_preemption()?;
     state().platform.overlay().show_badge(&window, "Glint 正在点击");
 
     if !state().platform.accessibility_trusted() {
@@ -550,6 +667,16 @@ fn click(method: &str, params: &Params) -> Result<Value, Error> {
     }
 
     let (x, y, label) = resolve_target(&effective, &window, scale_for(&window))?;
+    // If the target is an element token, make sure it is actually in view: an
+    // element in the tree can be scrolled out of its container, and clicking its
+    // stored frame would then land on whatever is at those coordinates instead.
+    if let Some(token) = effective.string("element_token") {
+        if !token.is_empty() {
+            if let Some(element) = state().snapshots.resolve(&token, Some(window.pid), Some(window.window_id)) {
+                let _ = state().platform.scroll_to_visible(window_id, element.index);
+            }
+        }
+    }
     let button = MouseButton::from_name(effective.string("button").as_deref());
     let count = effective.int("count").unwrap_or(1).clamp(1, 3) as u8;
     let modifiers = effective.string_list("modifiers");
@@ -579,6 +706,7 @@ fn mouse_move(params: &Params) -> Result<Value, Error> {
     let window = require_window(window_id)?;
     state().scopes.assert_allows_window(&window, "this action")?;
     authorize(window.pid, "悬停")?;
+    guard_against_user_preemption()?;
     state().platform.overlay().show_badge(&window, "Glint 正在移动");
 
     // A move with no coordinates re-centres the cursor on the window.
@@ -606,6 +734,7 @@ fn drag(params: &Params) -> Result<Value, Error> {
     let window = require_window(window_id)?;
     state().scopes.assert_allows_window(&window, "this action")?;
     authorize(window.pid, "拖拽")?;
+    guard_against_user_preemption()?;
     state().platform.overlay().show_badge(&window, "Glint 正在拖拽");
 
     if !state().platform.accessibility_trusted() {
@@ -657,6 +786,7 @@ fn scroll(params: &Params) -> Result<Value, Error> {
     let window = require_window(window_id)?;
     state().scopes.assert_allows_window(&window, "this action")?;
     authorize(window.pid, "滚动")?;
+    guard_against_user_preemption()?;
     state().platform.overlay().show_badge(&window, "Glint 正在滚动");
 
     if !state().platform.accessibility_trusted() {
@@ -706,6 +836,8 @@ fn type_text(params: &Params) -> Result<Value, Error> {
     let window = require_window(window_id)?;
     state().scopes.assert_allows_window(&window, "this action")?;
     authorize(window.pid, "输入文字")?;
+    guard_against_user_preemption()?;
+    guard_against_secure_input()?;
     state().platform.overlay().show_badge(&window, "Glint 正在输入");
 
     if !state().platform.accessibility_trusted() {
@@ -773,6 +905,8 @@ fn press_key(params: &Params) -> Result<Value, Error> {
         .unwrap_or_else(|| format!("pid {}", target.pid));
     state().scopes.assert_allows_pid(target.pid, &name, "this action")?;
     authorize(target.pid, "发送快捷键")?;
+    guard_against_user_preemption()?;
+    guard_against_secure_input()?;
     if let Some(window) = &target.window {
         state().platform.overlay().show_badge(window, "Glint 正在按键");
     }
@@ -813,6 +947,8 @@ fn press_key(params: &Params) -> Result<Value, Error> {
 fn hold_key(params: &Params) -> Result<Value, Error> {
     let target = resolve_process_target(params)?;
     authorize(target.pid, "按住按键")?;
+    guard_against_user_preemption()?;
+    guard_against_secure_input()?;
     if let Some(window) = &target.window {
         state().platform.overlay().show_badge(window, "Glint 正在按键");
     }
@@ -917,6 +1053,39 @@ fn perform_action(params: &Params) -> Result<Value, Error> {
         )))?;
     let (_, pid, window_id) = token_owner(&token)
         .ok_or_else(|| Error::not_found(format!("element token \"{token}\" has no owner")))?;
+
+    // Live re-verify: the element at this index may now be a different control
+    // (the app rebuilt its tree). Re-read the current element at the same index
+    // and require the role and label to still match. If it drifted, re-align the
+    // token against the live tree, and fail if it truly cannot be found.
+    let live = state().platform.accessibility(window_id, element.index + 1, 64)?;
+    let current = live.iter().find(|candidate| candidate.index == element.index);
+    match current {
+        Some(candidate)
+            if candidate.role == element.role && candidate.label == element.label =>
+        {
+            // Still the same control: safe to act.
+        }
+        Some(candidate) => {
+            return Err(Error::new(
+                "STALE_TOKEN",
+                format!(
+                    "element {token} was {} \"{}\", but the window now reports {} \"{}\"; \
+                     take a fresh snapshot before acting",
+                    element.role, element.label, candidate.role, candidate.label
+                ),
+            ));
+        }
+        None => {
+            return Err(Error::new(
+                "STALE_TOKEN",
+                format!(
+                    "element {token} is no longer in the window's accessibility tree; \
+                     take a fresh snapshot before acting"
+                ),
+            ));
+        }
+    }
 
     state().platform.perform_action(window_id, element.index, &action).map_err(|error| {
         Error::operation(format!(
@@ -1340,6 +1509,19 @@ mod tests {
         assert_eq!(base64(b"fo"), "Zm8=");
         assert_eq!(base64(b"foo"), "Zm9v");
         assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn user_preemption_is_detected_by_idle_time_going_backwards() {
+        // Agent acted when the user had been idle 40s; now the idle clock says 0.3s:
+        // someone touched the machine. That is preemption.
+        assert!(user_preempted(Some(40.0), 0.3, 2.0));
+        // No reset: idle only grew. Not preemption.
+        assert!(!user_preempted(Some(40.0), 41.0, 2.0));
+        // A reset from long ago (both values are old) is not a fresh takeover.
+        assert!(!user_preempted(Some(500.0), 400.0, 2.0));
+        // First call has nothing to compare against.
+        assert!(!user_preempted(None, 0.1, 2.0));
     }
 
     #[test]
