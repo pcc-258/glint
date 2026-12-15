@@ -180,6 +180,24 @@ try {
     }
   }
 
+  console.log('\nglint_script')
+  {
+    const script = await run('glint_script', {
+      code: `snap ${target.window_id} settle=0\nlog scripted\nrepeat 2 {\n  snap ${target.window_id}\n}`,
+    })
+    check('script executes its steps', script.value.ok === true, JSON.stringify(script.value.error))
+    check('all four steps ran (snap, log, snap, snap)', script.value.steps.length === 4, `${script.value.steps.length}`)
+    check('transcript renders', script.content[0]?.text?.includes('glint_script ok') && script.content[0]?.text?.includes('last snapshot'),
+      script.content[0]?.text?.slice(0, 160))
+    check('snapshot carried out in the result', script.value.snapshot?.window_id === target.window_id)
+    const failed = await run('glint_script', {
+      code: 'snap 1\ndefinitely_not_a_command',
+    })
+    check('syntax errors are reported, not thrown', failed.value.ok === false && failed.value.error?.code === 'SCRIPT_SYNTAX',
+      JSON.stringify(failed.value.error))
+    check('failed script names the line', failed.value.error?.message?.startsWith('line 2:'), failed.value.error?.message)
+  }
+
   console.log('\nargument validation')
   let rejected = false
   try {

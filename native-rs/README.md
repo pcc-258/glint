@@ -5,7 +5,7 @@ over a unix socket; this crate answers.
 
 ```bash
 cargo build --release            # macOS
-cargo test                       # the shared half: 28 tests, no screen needed
+cargo test                       # the shared half: 45 tests, no screen needed
 cargo check --target x86_64-pc-windows-msvc   # Windows, typechecked from macOS
 ```
 
@@ -104,7 +104,7 @@ Everything that is not a platform call lives here and is the same on both:
 
 | File | What it owns |
 | --- | --- |
-| `dispatch.rs` | the 24 handlers and the order of checks inside each |
+| `dispatch.rs` | the protocol handlers and the order of checks inside each |
 | `access.rs` | `none` / `app` / `machine` tiers, persisted to `access.json` at 0600 |
 | `scope.rs` | one app or one window, enforced natively so a scope is a real boundary |
 | `snapshots.rs` | element tokens like `s000007:12`, expired when a window is re-read |

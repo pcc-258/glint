@@ -170,7 +170,7 @@ mod tests {
         let (w, h, pixels) = decode_rgba(&png).expect("decode");
         assert_eq!((w, h), (width, height));
         // Row 1, column 2 must be where the encoder put it.
-        let offset = ((1 * width + 2) * 4) as usize;
+        let offset = ((width + 2) * 4) as usize;
         assert_eq!(&pixels[offset..offset + 4], &[1, 2, 7, 255]);
     }
 

@@ -118,7 +118,28 @@ fn element_key(element: &Element) -> String {
 ///
 /// Returns `None` when a diff would not help: no previous tree, an empty tree, or a
 /// change so large that the full render is easier to read.
+/// Whether a diff should be used, and the diff itself.
+///
+/// The plain string form is kept for the model-facing renderer; the structured
+/// list is what `glint_script` needs to test `if changed { ... }` without
+/// re-parsing text. Both come from the same pairing pass, so they cannot disagree.
+pub struct Diff {
+    pub text: String,
+    pub changed_count: usize,
+    pub added: Vec<usize>,
+    pub changed: Vec<usize>,
+    pub removed: Vec<usize>,
+}
+
 pub fn render_diff(previous: &[Element], current: &Snapshot) -> Option<String> {
+    diff_snapshots(previous, current).map(|diff| diff.text)
+}
+
+/// Pair the previous tree with the current one and describe the difference.
+///
+/// Returns `None` when a diff would not help: no previous tree, an empty tree, or
+/// a change so large that the full render is easier to read.
+pub fn diff_snapshots(previous: &[Element], current: &Snapshot) -> Option<Diff> {
     if previous.is_empty() || current.elements.is_empty() {
         return None;
     }
@@ -138,6 +159,9 @@ pub fn render_diff(previous: &[Element], current: &Snapshot) -> Option<String> {
     }
 
     let mut changed = 0usize;
+    let mut added = Vec::new();
+    let mut changed_indices = Vec::new();
+    let mut removed_indices = Vec::new();
     let mut lines = Vec::new();
     lines.push(format!(
         "# window {} \"{}\" pid={} (diff against previous snapshot)",
@@ -159,6 +183,7 @@ pub fn render_diff(previous: &[Element], current: &Snapshot) -> Option<String> {
             None => {
                 // No unpaired previous row with this identity: genuinely new.
                 changed += 1;
+                added.push(element.index);
                 lines.push(format!("+ [{}] {}", element.index, describe(element)));
             }
             Some(position) => {
@@ -169,25 +194,32 @@ pub fn render_diff(previous: &[Element], current: &Snapshot) -> Option<String> {
                     || old.actions != element.actions
                 {
                     changed += 1;
+                    changed_indices.push(element.index);
                     lines.push(format!("~ [{}] {}", element.index, describe(element)));
                 }
             }
         }
     }
     // Whatever is left unmatched on the previous side was removed.
-    for (identity, positions) in &unused_previous {
+    for positions in unused_previous.values() {
         for position in positions {
             changed += 1;
             let old = &previous[*position];
+            removed_indices.push(old.index);
             lines.push(format!("- [{}] {}", old.index, describe(old)));
-            let _ = identity;
         }
     }
 
     let total = current.elements.len().max(1);
     if changed == 0 {
         lines.push("(no changes since the previous snapshot)".to_string());
-        return Some(lines.join("\n"));
+        return Some(Diff {
+            text: lines.join("\n"),
+            changed_count: 0,
+            added,
+            changed: changed_indices,
+            removed: removed_indices,
+        });
     }
     if changed * 2 > total {
         return None;
@@ -201,7 +233,13 @@ pub fn render_diff(previous: &[Element], current: &Snapshot) -> Option<String> {
             current.elements.len()
         ));
     }
-    Some(lines.join("\n"))
+    Some(Diff {
+        text: lines.join("\n"),
+        changed_count: changed,
+        added,
+        changed: changed_indices,
+        removed: removed_indices,
+    })
 }
 
 /// One element as a single line, shared by the full renderer and the diff.
@@ -388,6 +426,36 @@ mod tests {
         let current = snapshot();
         let diff = render_diff(&previous, &current).expect("diff");
         assert!(diff.contains("no changes"), "diff was: {diff}");
+    }
+
+    #[test]
+    fn structured_diff_reports_what_changed_by_index() {
+        let previous = snapshot().elements.clone();
+        let mut current = snapshot();
+        let mut added = current.elements[1].clone();
+        added.index = 3;
+        added.label = "Pay now".into();
+        current.elements.push(added);
+        // Move focus off row 2, which the fixture has focused: same control, new state.
+        current.elements[2].focused = false;
+        let diff = diff_snapshots(&previous, &current).expect("diff");
+        assert_eq!(diff.changed_count, 2, "one added, one changed");
+        assert_eq!(diff.added, vec![3]);
+        assert_eq!(diff.changed, vec![2]);
+        assert!(diff.removed.is_empty());
+        // The text and the structured facts come from the same pass.
+        assert!(diff.text.contains("+ [3] AXButton \"Pay now\""), "{}", diff.text);
+        assert!(diff.text.contains("~ [2] AXButton \"inner\""), "{}", diff.text);
+        // Removing a row is reported too.
+        let mut shrunk = snapshot();
+        shrunk.elements.truncate(2);
+        let gone = diff_snapshots(&previous, &shrunk).expect("diff");
+        assert_eq!(gone.removed, vec![2]);
+        assert!(!gone.added.len().gt(&0));
+        // An identical tree reports zero changes, never a guess.
+        let same = diff_snapshots(&previous, &snapshot()).expect("diff");
+        assert_eq!(same.changed_count, 0);
+        assert!(!same.text.contains("+ ["));
     }
 
     #[test]

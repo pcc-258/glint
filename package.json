@@ -1,7 +1,7 @@
 {
   "name": "@local/dsh-computer-use",
-  "version": "0.5.0",
-  "description": "Glint \u2014 Codex-style computer use for DSH on macOS. Operates any app window in the background with its own click-through virtual cursor, never touching your real mouse or focus.",
+  "version": "0.6.0",
+  "description": "Glint — Codex-style computer use for DSH on macOS. Operates any app window in the background with its own click-through virtual cursor, never touching your real mouse or focus.",
   "type": "module",
   "main": "./index.js",
   "exports": {
@@ -38,9 +38,10 @@
     "check": "node scripts/check-plugin.mjs",
     "check:schemas": "node scripts/check-schemas.mjs",
     "check:tools": "node scripts/check-tools.mjs",
+    "check:script": "node scripts/check-script.mjs",
     "smoke": "node scripts/smoke.mjs",
     "demo": "node scripts/demo.mjs",
-    "test": "node scripts/check-schemas.mjs && node scripts/check-windows-static.mjs && node scripts/check-plugin.mjs && node scripts/check-tools.mjs && node scripts/smoke.mjs",
+    "test": "node scripts/check-schemas.mjs && node scripts/check-script.mjs && node scripts/check-windows-static.mjs && node scripts/check-plugin.mjs && node scripts/check-tools.mjs && node scripts/smoke.mjs",
     "check:windows": "node scripts/check-windows-static.mjs"
   },
   "keywords": [
@@ -74,7 +75,7 @@
   "dsh": {
     "id": "dsh-computer-use",
     "name": "Glint",
-    "version": "0.5.0",
+    "version": "0.6.0",
     "permissions": "Accessibility, Screen Recording",
     "bundle": {
       "patch": "./cordis.patch.yml"

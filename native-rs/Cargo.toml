@@ -1,6 +1,6 @@
 [package]
 name = "glint-native"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 rust-version = "1.75"
 description = "Glint native helper: background computer use for AI agents"

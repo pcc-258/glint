@@ -98,9 +98,12 @@ fn action_gate() -> &'static std::sync::Mutex<()> {
 /// This is the "physical input preemption" idea from the Skydive write-up, applied
 /// to a single-process helper: no EventTap is needed, because the idle clock is a
 /// monotonic count of physical input and it is enough to see it reset.
-fn user_input_gate() -> &'static std::sync::Mutex<Option<f64>> {
+/// `(last idle reading, quiet period pending)`: the reading is the idle time in
+/// seconds at the previous mutating action; the flag is set when a human took
+/// over and cleared once they have been quiet for `USER_QUIET_SECONDS`.
+fn user_input_gate() -> &'static std::sync::Mutex<Option<(f64, bool)>> {
     use std::sync::OnceLock;
-    static GATE: OnceLock<std::sync::Mutex<Option<f64>>> = OnceLock::new();
+    static GATE: OnceLock<std::sync::Mutex<Option<(f64, bool)>>> = OnceLock::new();
     GATE.get_or_init(|| std::sync::Mutex::new(None))
 }
 
@@ -112,26 +115,74 @@ fn user_input_gate() -> &'static std::sync::Mutex<Option<f64>> {
 /// minutes ago.
 const USER_TAKEOVER_SECONDS: f64 = 2.0;
 
+/// After a human takes over, how long they must be left alone before the agent
+/// may act again. The Skydive write-up calls this the quiet period: preempting a
+/// single action is not enough if the next one fires 200 ms later into the same
+/// burst of typing. Measured on the same idle clock; a kept growing idle time
+/// past this threshold means the human has stopped.
+const USER_QUIET_SECONDS: f64 = 1.2;
+
+/// Whether a human is still inside the quiet period after a takeover.
+pub fn still_in_quiet_period(current_idle: f64, quiet: f64) -> bool {
+    current_idle < quiet
+}
+
 /// If a human has taken the input device since the agent last acted, refuse.
 fn guard_against_user_preemption() -> Result<(), Error> {
     let Some(now) = state().platform.seconds_since_user_input() else {
         return Ok(());
     };
-    let mut last = user_input_gate().lock().unwrap();
-    if let Some(previous) = *last {
-        // Idle time going *down* means fresh physical input happened between calls.
-        if user_preempted(Some(previous), now, USER_TAKEOVER_SECONDS) {
-            *last = Some(now);
-            return Err(Error::new(
-                "USER_PREEMPTED",
-                "the user just used the keyboard or mouse, so the desktop may have \
-                 moved since the last observation; re-read the window and recompute \
-                 the target before acting again",
-            ));
+    // Check preemption and decide under one lock, but release the lock before
+    // releasing held keys (that posts input and must not hold the gate).
+    let (preempted, quiet) = {
+        let mut last = user_input_gate().lock().unwrap();
+        if let Some((previous_idle, quiet_pending)) = *last {
+            let reset = user_preempted(Some(previous_idle), now, USER_TAKEOVER_SECONDS);
+            if reset {
+                *last = Some((now, true));
+                (true, true)
+            } else if quiet_pending && still_in_quiet_period(now, USER_QUIET_SECONDS) {
+                *last = Some((now, true));
+                (false, true)
+            } else {
+                *last = Some((now, false));
+                (false, false)
+            }
+        } else {
+            *last = Some((now, false));
+            (false, false)
         }
+    };
+    if !preempted && !quiet {
+        return Ok(());
     }
-    *last = Some(now);
-    Ok(())
+    if preempted {
+        // A human just took over. Let go of anything the agent was holding before
+        // refusing, otherwise a held modifier or key would stay down on the target
+        // while the user types. The held list is drained so a second release is a
+        // no-op.
+        release_held_keys();
+    }
+    let message = if preempted {
+        "the user just used the keyboard or mouse, so the desktop may have \
+         moved since the last observation; re-read the window and recompute \
+         the target before acting again"
+    } else {
+        "the user is still actively using the keyboard or mouse; wait until they \
+         have stopped before acting again, then re-read the window"
+    };
+    Err(Error::new("USER_PREEMPTED", message))
+}
+
+/// Release every key recorded by `hold_key` as currently held.
+fn release_held_keys() {
+    let held: Vec<(i32, String)> = {
+        let mut guard = state().held_keys.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::take(&mut *guard)
+    };
+    for (pid, chord) in held {
+        let _ = state().platform.hold_key(pid, &chord, false);
+    }
 }
 
 /// Refuse to type into a password field.
@@ -541,19 +592,35 @@ fn snapshot(params: &Params) -> Result<Value, Error> {
     // since_previous=false to force the full tree, and a first read is always full.
     let since_previous = params.bool("since_previous").unwrap_or(true);
     let unfiltered = query.as_deref().map(|q| q.is_empty()).unwrap_or(true);
-    let diff = if format == "markdown" && since_previous && unfiltered {
-        replaced.as_deref().and_then(|previous| render::render_diff(previous, &snapshot))
+    // Compute the diff whenever the previous tree is comparable, even when the
+    // caller asked for the full tree: `changed` / `added` / `changed_indices` /
+    // `removed` are facts about the tree that glint_script tests `if changed` on,
+    // and a full re-read of an unchanged window must not report "changed".
+    let diff = if unfiltered {
+        replaced.as_deref().and_then(|previous| render::diff_snapshots(previous, &snapshot))
     } else {
         None
     };
+    let use_diff = format == "markdown" && since_previous && diff.is_some();
     if format == "markdown" || format == "both" {
-        result["tree_markdown"] = match &diff {
-            Some(diff_text) => serde_json::json!(diff_text),
-            None => serde_json::json!(render::render_markdown(&snapshot, query.as_deref())),
+        result["tree_markdown"] = match (&diff, use_diff) {
+            (Some(diff), true) => serde_json::json!(diff.text),
+            _ => serde_json::json!(render::render_markdown(&snapshot, query.as_deref())),
         };
     }
-    if diff.is_some() {
-        result["tree_is_diff"] = serde_json::json!(true);
+    if let Some(diff) = &diff {
+        if use_diff {
+            result["tree_is_diff"] = serde_json::json!(true);
+        }
+        // Whether anything actually changed since the previous read of this window,
+        // and what: `glint_script` tests `if changed` on this instead of sniffing
+        // the sentence in the tree text, and the model gets the index lists for
+        // free when it wants to look at just the changed rows.
+        result["changed"] = serde_json::json!(diff.changed_count > 0);
+        result["changed_count"] = serde_json::json!(diff.changed_count);
+        result["added"] = serde_json::json!(diff.added);
+        result["changed_indices"] = serde_json::json!(diff.changed);
+        result["removed"] = serde_json::json!(diff.removed);
     }
     if format == "elements" || format == "both" {
         result["elements"] = serde_json::json!(render::render_elements(&snapshot));
@@ -947,14 +1014,35 @@ fn press_key(params: &Params) -> Result<Value, Error> {
 fn hold_key(params: &Params) -> Result<Value, Error> {
     let target = resolve_process_target(params)?;
     authorize(target.pid, "按住按键")?;
-    guard_against_user_preemption()?;
-    guard_against_secure_input()?;
+    let chord = chord_from(params)?;
+    let down = params.bool("down").unwrap_or(true);
+    // Only taking hold is gated. Letting go must never be refused by the
+    // preemption gate or by secure input: a release is how the caller (or the
+    // helper's own preemption path) undoes a hold, and blocking it would leave
+    // a modifier stuck down on the target exactly when the human is typing.
+    if down {
+        guard_against_user_preemption()?;
+        guard_against_secure_input()?;
+    }
     if let Some(window) = &target.window {
         state().platform.overlay().show_badge(window, "Glint 正在按键");
     }
-    let chord = chord_from(params)?;
-    let down = params.bool("down").unwrap_or(true);
     state().platform.hold_key(target.pid, &chord, down)?;
+    // Remember what is held so preemption can let go of it. Chords are compared
+    // case-insensitively, matching how key names are parsed. A release is always
+    // honoured even after a preemption cleared the list: the target may still
+    // think the key is down if the user released their own copy later.
+    if down {
+        let mut held = state().held_keys.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let already = held.iter().any(|(pid, key)|
+            *pid == target.pid && key.eq_ignore_ascii_case(&chord));
+        if !already {
+            held.push((target.pid, chord.clone()));
+        }
+    } else {
+        let mut held = state().held_keys.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        held.retain(|(pid, key)| !(*pid == target.pid && key.eq_ignore_ascii_case(&chord)));
+    }
 
     match &target.window {
         Some(window) => Ok(action_report("hold_key", window,
@@ -1509,6 +1597,16 @@ mod tests {
         assert_eq!(base64(b"fo"), "Zm8=");
         assert_eq!(base64(b"foo"), "Zm9v");
         assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn the_quiet_period_ends_once_the_human_has_stopped() {
+        // A human who typed 0.2s ago is still inside the quiet window; 1.2s of
+        // silence means they stopped and the agent may re-observe and act.
+        assert!(still_in_quiet_period(0.2, 1.2));
+        assert!(still_in_quiet_period(1.19, 1.2));
+        assert!(!still_in_quiet_period(1.2, 1.2));
+        assert!(!still_in_quiet_period(30.0, 1.2));
     }
 
     #[test]

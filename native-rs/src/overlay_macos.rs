@@ -983,8 +983,6 @@ fn dispatch_main(body: impl FnOnce() + Send + 'static) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     /// The conversion that was wrong, tested without a screen.
     ///
     /// Both values below are the real geometry on this machine: the primary display

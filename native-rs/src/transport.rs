@@ -151,7 +151,6 @@ mod tests {
         use std::io::{BufRead, BufReader, Write};
         use std::os::unix::net::UnixStream;
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::Arc;
 
         static SERVED: AtomicUsize = AtomicUsize::new(0);
         fn handler(line: &str) -> String {

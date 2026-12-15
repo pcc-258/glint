@@ -181,6 +181,12 @@ glint_type_text  window_id=123 text="hello" element_token=s000003:44
 glint_screenshot window_id=123
 ```
 
+For multi-step work, use `glint_script` — one tool call, many steps:
+
+```
+glint_script code="snap 123 settle=400; click @12; type @4 \"hello\"; key cmd+s"
+```
+
 Prefer **element tokens** over pixels: resolution-independent, works on background
 windows, and survives occlusion. Use screenshot pixels when the tree is empty or
 misleading (Electron, canvas, games) — those are the pixels of the window you
@@ -198,6 +204,8 @@ captured, origin top-left.
 `glint_press_key`, `glint_hold_key`, `glint_perform_action`, `glint_set_value`
 
 **Lifecycle** — `glint_launch_app`, `glint_activate`, `glint_raise_window`
+
+**Orchestration** — `glint_script` (Code-Act: one script, many helper calls; stops at the first failure, releases held keys, returns the last snapshot)
 
 **Appearance** — `glint_cursor`, `glint_cursor_theme`
 
@@ -226,7 +234,7 @@ never shifts where clicks land.
 ```
 ┌──────────────────────────────┐
 │ DSH (node)                   │
-│  index.js       24 tools     │
+│  index.js       26 tools     │
 │  lib/helper-client.js        │
 └───────────┬──────────────────┘
             │ unix socket, JSON lines, 0600
@@ -267,13 +275,13 @@ command. There is no Swift in the build path any more.
 | Linux | **Out of scope, by decision.** X11 has no per-window input injection: only XTEST exists, and it necessarily moves the real pointer, which contradicts this project's core constraint. There is no version of Linux support that satisfies it |
 
 The native layer is one Rust crate, `native-rs/`. Its platform-neutral half — the
-wire protocol, the 24 tool handlers, approval tiers, scopes, snapshot tokens, the
+wire protocol, the protocol handlers, approval tiers, scopes, snapshot tokens, the
 coordinate model, and the cursor rasterizer — is shared verbatim. A platform only
 implements one trait, `Platform`, and gets everything above it for free.
 
 ```text
 native-rs/src/
-  dispatch.rs      the 24 tool handlers, and the order of checks inside each
+  dispatch.rs      the protocol handlers, and the order of checks inside each
   access.rs        none / app / machine tiers, persisted
   scope.rs         one app, or one window, enforced natively
   snapshots.rs     element tokens and their expiry
@@ -310,8 +318,9 @@ npm run build:native                  # build + install
 npm run build:native -- --no-install  # build only
 npm run build:native -- --universal   # both architectures
 npm test                              # everything, including the native layer
-npm run check                         # plugin loads, 24 tools register
+npm run check                         # plugin loads, 26 tools register
 npm run check:tools                   # real execute path
+npm run check:script                  # glint_script parser/executor self-test
 npm run smoke                         # native layer
 npm run demo                          # end-to-end: background type, verify, close
 ```

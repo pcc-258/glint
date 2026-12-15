@@ -18,6 +18,7 @@ import { tools } from './lib/tool-schemas.js'
 import { accessTools } from './lib/scope-schemas.js'
 import { cursorThemeTools } from './lib/cursor-schemas.js'
 import { toJsonSchema } from './lib/schema-adapter.js'
+import { runScript, renderScriptTranscript } from './lib/script.js'
 
 export const name = 'dsh-computer-use'
 export const inject = ['tools', 'systemPrompt']
@@ -57,6 +58,34 @@ A re-read of a window you have already seen is a **diff** by default: rows are
 tagged \`+\` added, \`-\` removed, \`~\` changed, and unchanged rows are omitted. That
 keeps your context small. Pass \`since_previous: false\` when you want the whole
 tree, for example after \`query\` filtering or when the diff is hard to follow.
+
+### Prefer one script for multi-step work
+For anything longer than a step or two — filling a form, paging through a list,
+waiting for something to load — use \`glint_script\` instead of a chain of atomic
+tool calls. One script is one tool call; each step is still an ordinary helper
+call, so scope, approval, the badge and every guard apply exactly as they do to
+the atomic tools. The script stops at the first failing step, says which line
+failed and why, releases any key it was holding, and ends with the last snapshot
+it took.
+
+\`\`\`
+snap 1756 settle=400
+click @12
+type @4 "hello"
+key cmd+s
+snap 1756 settle=800
+\`\`\`
+
+\`@N\` is element N of the latest snapshot the script took; full tokens also work.
+Commands: \`snap\` (window, \`settle=\`, \`max=\`, \`depth=\`, \`query=\`, \`full=\`), \`click\`
+(\`@N\` | token | \`x,y\`, with \`button=\`, \`count=\`, \`mods=\`), \`move\`, \`type\` (optional
+target then quoted text), \`key\` (chord, \`times=\`), \`hold\` (\`down=false\` to release),
+\`scroll\` (direction or \`dx=\`/\`dy=\`, \`amount=\`, \`at=\`), \`drag\` (from to, \`dur=\`),
+\`press\` (token or @N, \`action=\`), \`set\` (token or @N, value), \`wait\` ms, \`log\` text.
+\`repeat N { ... }\` and \`if changed { ... } else { ... }\` work inside a script; a
+\`snap\` after an action reports whether the tree changed. Single one-off
+observations and actions can still use the atomic tools — both share the same
+snapshot store.
 
 ### Scope first
 Before operating, narrow the surface with \`glint_scope\`. Set
@@ -136,14 +165,18 @@ compiling when no artifact matches this Mac.`
 function fail(error, hint) {
   if (error instanceof HelperError) {
     const suffix = hint ? `\n${hint}` : ''
-    if (error.code === 'HELPER_MISSING') return new Error(helperMissingMessage() + suffix)
-    if (error.code === 'PERMISSION_REQUIRED') {
-      return new Error(`${error.message}\nCall glint_permissions with request:true to open the macOS prompts.${suffix}`)
+    let wrapped
+    if (error.code === 'HELPER_MISSING') wrapped = new Error(helperMissingMessage() + suffix)
+    else if (error.code === 'PERMISSION_REQUIRED') {
+      wrapped = new Error(`${error.message}\nCall glint_permissions with request:true to open the macOS prompts.${suffix}`)
+    } else if (error.code === 'NOT_FOUND') {
+      wrapped = new Error(`${error.message}\nCall glint_list_windows and glint_snapshot again — ids and tokens do not survive window or snapshot changes.${suffix}`)
+    } else {
+      wrapped = new Error(error.message + suffix)
     }
-    if (error.code === 'NOT_FOUND') {
-      return new Error(`${error.message}\nCall glint_list_windows and glint_snapshot again — ids and tokens do not survive window or snapshot changes.${suffix}`)
-    }
-    return new Error(error.message + suffix)
+    // Keep the stable code: glint_script's transcript and hints key on it.
+    wrapped.code = error.code
+    return wrapped
   }
   return error instanceof Error ? error : new Error(String(error))
 }
@@ -377,6 +410,21 @@ export async function apply(ctx, config = {}) {
         'theme', 'image_path', 'scale', 'open_picker', 'action',
       ]), exec)
     },
+    async glint_script(args, exec) {
+      const code = typeof args.code === 'string' ? args.code : ''
+      // Every call goes through `call`, so scope, approval tiers, the badge and
+      // the preemption/secure-input guards are enforced by the helper exactly
+      // as for the atomic tools. The script layer only orchestrates and stops
+      // at the first failure.
+      return runScript({
+        code,
+        window_id: Number.isInteger(args.window_id) ? args.window_id : undefined,
+        max_steps: args.max_steps,
+        timeout_ms: args.timeout_ms,
+        signal: exec?.signal,
+        call: (method, params) => call(method, params, exec),
+      })
+    },
   }
 
   const imageHandlers = {
@@ -391,11 +439,19 @@ export async function apply(ctx, config = {}) {
   // ---- Registration ---------------------------------------------------------
   for (const schema of [...tools, ...accessTools, ...cursorThemeTools]) {
     const isImage = schema.name === 'glint_screenshot' || schema.name === 'glint_zoom'
+    const isScript = schema.name === 'glint_script'
     const definition = {
       name: schema.name,
       description: schema.description,
       parameters: toJsonSchema(schema.parameters),
-      output: isImage ? imageOutput : objectOutput,
+      output: isImage
+        ? imageOutput
+        : isScript
+          ? {
+              schema: { type: 'object', additionalProperties: true },
+              render: (_args, value) => [{ type: 'text', text: renderScriptTranscript(value) }],
+            }
+          : objectOutput,
       async execute(args, exec) {
         await startup
         const handler = isImage ? imageHandlers[schema.name] : handlers[schema.name]

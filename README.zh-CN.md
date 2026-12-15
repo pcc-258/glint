@@ -111,6 +111,12 @@ glint_type_text  window_id=123 text="你好" element_token=s000003:44
 glint_screenshot window_id=123
 ```
 
+多步操作优先用 `glint_script`——一次工具调用跑完一串步骤：
+
+```
+glint_script code="snap 123 settle=400; click @12; type @4 \"hello\"; key cmd+s"
+```
+
 优先用**元素 token**：与分辨率无关、后台可用、不怕窗口被遮挡。
 无障碍树为空或不准时（Electron、canvas、游戏）才用截图像素——那是你截图那个窗口的像素，原点左上。
 
@@ -137,7 +143,7 @@ glint_cursor_theme open_picker=true   # 弹文件选择器
 ```
 ┌──────────────────────────────┐
 │ DSH (node)                   │
-│  index.js       24 个工具     │
+│  index.js       26 个工具     │
 │  lib/helper-client.js        │
 └───────────┬──────────────────┘
             │ unix socket, JSON lines, 0600
@@ -183,7 +189,7 @@ designated => identifier "com.local.dsh.computer-use"
 ```bash
 npm run build:native                  # 编译 + 安装
 npm run build:native -- --no-install  # 只编译
-npm run check                         # 插件加载 + 24 个工具
+npm run check                         # 插件加载 + 26 个工具
 npm run check:tools                   # 真实 execute 链路
 npm run smoke                         # 原生层
 npm run demo                          # 端到端：后台输入、验证、关闭
