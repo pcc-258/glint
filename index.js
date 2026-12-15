@@ -125,9 +125,11 @@ still the same role and label. If the window rebuilt its tree and the index now
 points at something else, the tool fails with \`STALE_TOKEN\`: take a fresh
 snapshot rather than retrying the same token.
 
-If the **user** touches the keyboard or mouse while you are working, the next
-action fails with \`USER_PREEMPTED\`: the screen you reasoned about has moved.
-Re-read the window and recompute, do not retry the old coordinates.
+The user may be using the same apps **at the same time** as you: shared control
+is expected, and actions are never refused because the user touched the mouse or
+keyboard. Results carry \`user_active\` / \`user_idle_seconds\`; when
+\`user_active\` is true, re-read the window before your next action, because it
+may have changed under the user's hands.
 If a password field has secure input focus, typing fails with
 \`SECURE_INPUT_ACTIVE\`: never type into a credential field; ask the user.
 
@@ -413,9 +415,9 @@ export async function apply(ctx, config = {}) {
     async glint_script(args, exec) {
       const code = typeof args.code === 'string' ? args.code : ''
       // Every call goes through `call`, so scope, approval tiers, the badge and
-      // the preemption/secure-input guards are enforced by the helper exactly
-      // as for the atomic tools. The script layer only orchestrates and stops
-      // at the first failure.
+      // the secure-input guard are enforced by the helper exactly as for the
+      // atomic tools. The script layer only orchestrates and stops at the first
+      // failure. User activity is advisory and never fails a step.
       return runScript({
         code,
         window_id: Number.isInteger(args.window_id) ? args.window_id : undefined,

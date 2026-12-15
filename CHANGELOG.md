@@ -20,8 +20,8 @@ atomic tools have.
     token also works); a `snap` after an action reports whether the tree
     changed, which is what `if changed` tests;
   - every statement is still an ordinary helper call, so scope, approval tiers,
-    the activity badge, live token verification, user-preemption and
-    secure-input guards are enforced by the helper exactly as for atomic tools;
+    the activity badge, live token verification and the secure-input guard are
+    enforced by the helper exactly as for atomic tools;
   - stops at the first failed step and reports `line`, `step`, `code` and a
     recovery hint; step cap (default 80, hard cap 200), wall-clock budget
     (default 60 s, hard cap 300 s), `wait` capped at 10 s;
@@ -32,15 +32,14 @@ atomic tools have.
   `changed_count`, `added`, `changed_indices`, `removed` whenever a previous
   tree is comparable — computed from the same one-to-one pairing as the diff,
   so the sentence in the tree text and the facts can never disagree.
-- **Held-key release and a quiet period on preemption.** `hold_key` now records
-  what it is holding; when the user takes over the keyboard (`USER_PREEMPTED`),
-  the helper lets go of everything it held before refusing, so no modifier stays
-  stuck on the target. It also refuses while the human is still actively typing
-  or moving the mouse (idle time below 1.2 s, `USER_QUIET_SECONDS`), so a
-  script cannot immediately fire its next step into the same burst of input.
-  Releasing a held key (`hold_key down=false`) is never refused by the
-  preemption or secure-input gates: a release is how a hold is undone, and
-  blocking it would leave the key stuck down exactly when the user is typing.
+- **Cooperative-use advisory, not a gate.** Results (`snapshot` and every
+  action report) now carry `user_active` and `user_idle_seconds` when the
+  platform can report an idle clock. It is purely advisory: the user and the
+  agent may operate the machine **at the same time** — shared control is the
+  baseline — so user activity never fails or blocks an action. When
+  `user_active` is true the model knows a re-read before its next action is
+  wise. (`USER_PREEMPTED` from 0.5.0 is removed.) Letting go of a held key
+  (`hold_key down=false`) is never refused by the secure-input gate.
 - **`scripts/check-script.mjs`** — parser/executor/transcript unit tests
   (fake helper, no screen), wired into `npm test` as `npm run check:script`;
   `scripts/check-tools.mjs` also drives `glint_script` live against a window.
@@ -48,7 +47,7 @@ atomic tools have.
 ### Changed
 
 - `fail(error)` now keeps `error.code` on the re-thrown `Error`, so script
-  failures carry the helper's stable code (`STALE_TOKEN`, `USER_PREEMPTED`, …).
+  failures carry the helper's stable code (`STALE_TOKEN`, `OUT_OF_SCOPE`, …).
 - Prompt guidance: prefer `glint_script` for multi-step work; atomic tools
   remain for single observations/actions and share the same snapshot store.
 - README tool counts (25 → 26) and the `glint_script` example added.
@@ -62,6 +61,10 @@ atomic tools have.
   Guardian classifier remain out of scope for a DSH plugin (as noted in 0.5.0).
 
 ## 0.5.0
+
+> Superseded in 0.6.0: the `USER_PREEMPTED` gate introduced here refused actions
+> when the user touched the keyboard or mouse. Shared control is a baseline
+> requirement, so that gate is gone; user activity is advisory only now.
 
 Design pass after studying the two Zhihu write-ups on Chrome/Codex `Computer Use`
 (the Skydive reverse-engineering and the Browser-Use/Computer-Use comparison). The

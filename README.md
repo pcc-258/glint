@@ -33,6 +33,11 @@ Glint takes the other path:
 | Approval | blanket | per application, by dialog |
 | Limits | prompt-level | enforced in native code |
 
+**You and the agent can work at the same time.** Shared control is the baseline:
+Glint never fails an action because you touched the mouse or keyboard. Results
+carry an advisory `user_active` flag so the model knows to re-read a window you
+are also using.
+
 ## Three boundaries
 
 **1. Approval at three tiers, granted once.** Authorization is a standing decision,

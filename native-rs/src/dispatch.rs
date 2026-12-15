@@ -70,14 +70,17 @@ pub fn dispatch(line: &str) -> String {
     }
 }
 
-/// Pure decision for the preemption gate: given the previous and current idle
-/// time, did fresh physical input happen between the two? Separated because the
-/// real clock cannot be driven from a test.
-pub fn user_preempted(previous_idle: Option<f64>, current_idle: f64, recent: f64) -> bool {
-    match previous_idle {
-        Some(previous) => current_idle + 0.05 < previous && current_idle < recent,
-        None => false,
-    }
+/// How recently a physical input counts as "the user is also active".
+///
+/// Advisory only. The user and the agent may operate the machine at the same
+/// time — shared control is the point — so this never gates an action. It is
+/// reported on observations so the model knows the window may be changing
+/// under the human's hands too, and should re-read before the next action.
+const USER_ACTIVE_SECONDS: f64 = 2.0;
+
+/// Whether physical input happened within `recent` seconds.
+pub fn user_is_active(idle_seconds: f64, recent: f64) -> bool {
+    idle_seconds < recent
 }
 
 /// The gate every request passes through.
@@ -87,102 +90,14 @@ fn action_gate() -> &'static std::sync::Mutex<()> {
     GATE.get_or_init(|| std::sync::Mutex::new(()))
 }
 
-/// The last idle-time reading the helper acted under, as an event counter.
+/// The user's recent activity as an advisory pair: `(active, idle_seconds)`.
 ///
-/// Every mutating action records `seconds_since_user_input()` before it acts. If
-/// the *next* action sees that number go **down**, a human typed or moved the
-/// mouse in between, which means the coordinates the model computed from the old
-/// screenshot may now point somewhere else. Rather than keep clicking a desktop
-/// that moved underneath it, the helper refuses and tells the model to re-observe.
-///
-/// This is the "physical input preemption" idea from the Skydive write-up, applied
-/// to a single-process helper: no EventTap is needed, because the idle clock is a
-/// monotonic count of physical input and it is enough to see it reset.
-/// `(last idle reading, quiet period pending)`: the reading is the idle time in
-/// seconds at the previous mutating action; the flag is set when a human took
-/// over and cleared once they have been quiet for `USER_QUIET_SECONDS`.
-fn user_input_gate() -> &'static std::sync::Mutex<Option<(f64, bool)>> {
-    use std::sync::OnceLock;
-    static GATE: OnceLock<std::sync::Mutex<Option<(f64, bool)>>> = OnceLock::new();
-    GATE.get_or_init(|| std::sync::Mutex::new(None))
-}
-
-/// How recently a user input counts as "the desktop just moved".
-///
-/// A user who typed within this window while the agent was thinking means the
-/// screen the model is reasoning about is stale. Two seconds is long enough to
-/// catch a human taking over and short enough not to fire from a stray touch
-/// minutes ago.
-const USER_TAKEOVER_SECONDS: f64 = 2.0;
-
-/// After a human takes over, how long they must be left alone before the agent
-/// may act again. The Skydive write-up calls this the quiet period: preempting a
-/// single action is not enough if the next one fires 200 ms later into the same
-/// burst of typing. Measured on the same idle clock; a kept growing idle time
-/// past this threshold means the human has stopped.
-const USER_QUIET_SECONDS: f64 = 1.2;
-
-/// Whether a human is still inside the quiet period after a takeover.
-pub fn still_in_quiet_period(current_idle: f64, quiet: f64) -> bool {
-    current_idle < quiet
-}
-
-/// If a human has taken the input device since the agent last acted, refuse.
-fn guard_against_user_preemption() -> Result<(), Error> {
-    let Some(now) = state().platform.seconds_since_user_input() else {
-        return Ok(());
-    };
-    // Check preemption and decide under one lock, but release the lock before
-    // releasing held keys (that posts input and must not hold the gate).
-    let (preempted, quiet) = {
-        let mut last = user_input_gate().lock().unwrap();
-        if let Some((previous_idle, quiet_pending)) = *last {
-            let reset = user_preempted(Some(previous_idle), now, USER_TAKEOVER_SECONDS);
-            if reset {
-                *last = Some((now, true));
-                (true, true)
-            } else if quiet_pending && still_in_quiet_period(now, USER_QUIET_SECONDS) {
-                *last = Some((now, true));
-                (false, true)
-            } else {
-                *last = Some((now, false));
-                (false, false)
-            }
-        } else {
-            *last = Some((now, false));
-            (false, false)
-        }
-    };
-    if !preempted && !quiet {
-        return Ok(());
-    }
-    if preempted {
-        // A human just took over. Let go of anything the agent was holding before
-        // refusing, otherwise a held modifier or key would stay down on the target
-        // while the user types. The held list is drained so a second release is a
-        // no-op.
-        release_held_keys();
-    }
-    let message = if preempted {
-        "the user just used the keyboard or mouse, so the desktop may have \
-         moved since the last observation; re-read the window and recompute \
-         the target before acting again"
-    } else {
-        "the user is still actively using the keyboard or mouse; wait until they \
-         have stopped before acting again, then re-read the window"
-    };
-    Err(Error::new("USER_PREEMPTED", message))
-}
-
-/// Release every key recorded by `hold_key` as currently held.
-fn release_held_keys() {
-    let held: Vec<(i32, String)> = {
-        let mut guard = state().held_keys.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        std::mem::take(&mut *guard)
-    };
-    for (pid, chord) in held {
-        let _ = state().platform.hold_key(pid, &chord, false);
-    }
+/// Returned on observations and action reports so the model can tell that the
+/// human is working alongside it. It must never be used to refuse an action:
+/// cooperative use means the agent keeps working while the user types or moves
+/// the mouse. `None` when the platform cannot report an idle clock.
+fn user_activity() -> Option<(bool, f64)> {
+    state().platform.seconds_since_user_input().map(|idle| (user_is_active(idle, USER_ACTIVE_SECONDS), idle))
 }
 
 /// Refuse to type into a password field.
@@ -369,6 +284,13 @@ fn action_report(method: &str, window: &Window, target: (f64, f64),
         "real_cursor_untouched": true,
         "focus_unchanged": true,
     });
+    // Advisory: the user may be operating the machine at the same time. Shared
+    // control is allowed, so this never blocks; it just tells the model a human
+    // is also active and a re-read before the next action is wise.
+    if let Some((active, idle)) = user_activity() {
+        result["user_active"] = serde_json::json!(active);
+        result["user_idle_seconds"] = serde_json::json!((idle * 1000.0).round() / 1000.0);
+    }
     if let (Some(map), Some(extra)) = (result.as_object_mut(), extra.as_object()) {
         for (key, value) in extra {
             map.insert(key.clone(), value.clone());
@@ -585,6 +507,12 @@ fn snapshot(params: &Params) -> Result<Value, Error> {
             "width": window.width, "height": window.height,
         },
     });
+    // Advisory only: a human using the machine at the same time is fine and
+    // expected; knowing it helps the model re-read a shared window more often.
+    if let Some((active, idle)) = user_activity() {
+        result["user_active"] = serde_json::json!(active);
+        result["user_idle_seconds"] = serde_json::json!((idle * 1000.0).round() / 1000.0);
+    }
 
     let format = params.string("tree_format").unwrap_or_else(|| "markdown".into()).to_lowercase();
     // `since_previous` is on by default for markdown: re-reading a window that only
@@ -718,7 +646,6 @@ fn click(method: &str, params: &Params) -> Result<Value, Error> {
     let window = require_window(window_id)?;
     state().scopes.assert_allows_window(&window, "this action")?;
     authorize(window.pid, "点击")?;
-    guard_against_user_preemption()?;
     state().platform.overlay().show_badge(&window, "Glint 正在点击");
 
     if !state().platform.accessibility_trusted() {
@@ -773,7 +700,6 @@ fn mouse_move(params: &Params) -> Result<Value, Error> {
     let window = require_window(window_id)?;
     state().scopes.assert_allows_window(&window, "this action")?;
     authorize(window.pid, "悬停")?;
-    guard_against_user_preemption()?;
     state().platform.overlay().show_badge(&window, "Glint 正在移动");
 
     // A move with no coordinates re-centres the cursor on the window.
@@ -801,7 +727,6 @@ fn drag(params: &Params) -> Result<Value, Error> {
     let window = require_window(window_id)?;
     state().scopes.assert_allows_window(&window, "this action")?;
     authorize(window.pid, "拖拽")?;
-    guard_against_user_preemption()?;
     state().platform.overlay().show_badge(&window, "Glint 正在拖拽");
 
     if !state().platform.accessibility_trusted() {
@@ -853,7 +778,6 @@ fn scroll(params: &Params) -> Result<Value, Error> {
     let window = require_window(window_id)?;
     state().scopes.assert_allows_window(&window, "this action")?;
     authorize(window.pid, "滚动")?;
-    guard_against_user_preemption()?;
     state().platform.overlay().show_badge(&window, "Glint 正在滚动");
 
     if !state().platform.accessibility_trusted() {
@@ -903,7 +827,6 @@ fn type_text(params: &Params) -> Result<Value, Error> {
     let window = require_window(window_id)?;
     state().scopes.assert_allows_window(&window, "this action")?;
     authorize(window.pid, "输入文字")?;
-    guard_against_user_preemption()?;
     guard_against_secure_input()?;
     state().platform.overlay().show_badge(&window, "Glint 正在输入");
 
@@ -972,7 +895,6 @@ fn press_key(params: &Params) -> Result<Value, Error> {
         .unwrap_or_else(|| format!("pid {}", target.pid));
     state().scopes.assert_allows_pid(target.pid, &name, "this action")?;
     authorize(target.pid, "发送快捷键")?;
-    guard_against_user_preemption()?;
     guard_against_secure_input()?;
     if let Some(window) = &target.window {
         state().platform.overlay().show_badge(window, "Glint 正在按键");
@@ -1016,33 +938,15 @@ fn hold_key(params: &Params) -> Result<Value, Error> {
     authorize(target.pid, "按住按键")?;
     let chord = chord_from(params)?;
     let down = params.bool("down").unwrap_or(true);
-    // Only taking hold is gated. Letting go must never be refused by the
-    // preemption gate or by secure input: a release is how the caller (or the
-    // helper's own preemption path) undoes a hold, and blocking it would leave
-    // a modifier stuck down on the target exactly when the human is typing.
+    // Letting go is never refused: a release is how a hold is undone, and
+    // blocking it would leave a key stuck down on the target.
     if down {
-        guard_against_user_preemption()?;
         guard_against_secure_input()?;
     }
     if let Some(window) = &target.window {
         state().platform.overlay().show_badge(window, "Glint 正在按键");
     }
     state().platform.hold_key(target.pid, &chord, down)?;
-    // Remember what is held so preemption can let go of it. Chords are compared
-    // case-insensitively, matching how key names are parsed. A release is always
-    // honoured even after a preemption cleared the list: the target may still
-    // think the key is down if the user released their own copy later.
-    if down {
-        let mut held = state().held_keys.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let already = held.iter().any(|(pid, key)|
-            *pid == target.pid && key.eq_ignore_ascii_case(&chord));
-        if !already {
-            held.push((target.pid, chord.clone()));
-        }
-    } else {
-        let mut held = state().held_keys.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        held.retain(|(pid, key)| !(*pid == target.pid && key.eq_ignore_ascii_case(&chord)));
-    }
 
     match &target.window {
         Some(window) => Ok(action_report("hold_key", window,
@@ -1600,26 +1504,13 @@ mod tests {
     }
 
     #[test]
-    fn the_quiet_period_ends_once_the_human_has_stopped() {
-        // A human who typed 0.2s ago is still inside the quiet window; 1.2s of
-        // silence means they stopped and the agent may re-observe and act.
-        assert!(still_in_quiet_period(0.2, 1.2));
-        assert!(still_in_quiet_period(1.19, 1.2));
-        assert!(!still_in_quiet_period(1.2, 1.2));
-        assert!(!still_in_quiet_period(30.0, 1.2));
-    }
-
-    #[test]
-    fn user_preemption_is_detected_by_idle_time_going_backwards() {
-        // Agent acted when the user had been idle 40s; now the idle clock says 0.3s:
-        // someone touched the machine. That is preemption.
-        assert!(user_preempted(Some(40.0), 0.3, 2.0));
-        // No reset: idle only grew. Not preemption.
-        assert!(!user_preempted(Some(40.0), 41.0, 2.0));
-        // A reset from long ago (both values are old) is not a fresh takeover.
-        assert!(!user_preempted(Some(500.0), 400.0, 2.0));
-        // First call has nothing to compare against.
-        assert!(!user_preempted(None, 0.1, 2.0));
+    fn recent_user_input_is_reported_active_but_never_gates() {
+        // Idle time below the threshold means the user is also working right now;
+        // it is reported as an advisory so the model can re-read a shared window.
+        assert!(user_is_active(0.2, 2.0));
+        assert!(user_is_active(1.99, 2.0));
+        assert!(!user_is_active(2.0, 2.0));
+        assert!(!user_is_active(30.0, 2.0));
     }
 
     #[test]

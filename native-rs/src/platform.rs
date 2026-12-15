@@ -218,9 +218,10 @@ pub trait Platform {
 
     /// Seconds since any *physical* input, or `None` when the platform cannot say.
     ///
-    /// This is how the helper notices the user has taken the keyboard or mouse back.
-    /// It must not be driven by events the helper itself posts: the point is to tell a
-    /// human apart from the agent. On macOS that means reading the combined-session
+    /// Advisory: reported as `user_active` so the model knows a human is also
+    /// using the machine (shared control is allowed, never blocked). It must not
+    /// be driven by events the helper itself posts: the point is to tell a human
+    /// apart from the agent. On macOS that means reading the combined-session
     /// idle clock, which `CGEventPostToPid` does not disturb.
     fn seconds_since_user_input(&self) -> Option<f64> {
         None

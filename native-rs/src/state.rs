@@ -19,12 +19,6 @@ pub struct State {
     pub cursor: Mutex<CursorPreferences>,
     /// The scale of the most recent capture, used to convert pixel coordinates.
     pub last_scale: Mutex<f64>,
-    /// Keys the agent is currently holding down through `hold_key`, as
-    /// (pid, chord). Tracked so that when the user takes over the keyboard the
-    /// helper releases everything it held instead of leaving a stuck modifier
-    /// on the target process (the "physical input preemption" rule from the
-    /// Skydive write-up).
-    pub held_keys: Mutex<Vec<(i32, String)>>,
 }
 
 impl State {
@@ -37,7 +31,6 @@ impl State {
             snapshots: SnapshotStore::new(),
             cursor: Mutex::new(cursor),
             last_scale: Mutex::new(2.0),
-            held_keys: Mutex::new(Vec::new()),
             platform,
         };
         state.apply_cursor();
