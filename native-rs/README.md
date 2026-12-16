@@ -5,7 +5,7 @@ over a unix socket; this crate answers.
 
 ```bash
 cargo build --release            # macOS
-cargo test                       # the shared half: 45 tests, no screen needed
+cargo test                       # the shared half: 49 tests, no screen needed
 cargo check --target x86_64-pc-windows-msvc   # Windows, typechecked from macOS
 ```
 

@@ -123,6 +123,7 @@ pub fn write_info_file(socket: &Path) {
         "bundle_id": glint_native::state::state().platform.bundle_id(),
         "helper_path": glint_native::state::state().platform.helper_path(),
         "version": 1,
+        "helper_version": env!("CARGO_PKG_VERSION"),
         "started_at": glint_native::access::now_iso(),
     });
     let path = format!("{}.json", socket.display());

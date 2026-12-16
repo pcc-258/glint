@@ -75,6 +75,15 @@ if [ "${DSH_CU_SKIP_COMPILE:-0}" != "1" ]; then
   mkdir -p "$STAGE/Contents/MacOS" "$STAGE/Contents/Resources"
   cp "$BUILD/$EXECUTABLE" "$STAGE/Contents/MacOS/$EXECUTABLE"
   cp "$NATIVE/Info.plist" "$STAGE/Contents/Info.plist"
+  # The bundle version must match the plugin version (package.json), so the
+  # installer can tell an old installed helper from a current one and replace
+  # it after an upgrade instead of silently keeping a stale helper.
+  VERSION="$(node -p "require('$ROOT/package.json').version" 2>/dev/null || echo '0.0.0')"
+  PLIST="$STAGE/Contents/Info.plist"
+  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$PLIST" 2>/dev/null \
+    || /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string $VERSION" "$PLIST"
+  /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $VERSION" "$PLIST" 2>/dev/null \
+    || /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string $VERSION" "$PLIST"
   chmod +x "$STAGE/Contents/MacOS/$EXECUTABLE"
 else
   echo "==> reusing staged bundle at $STAGE"

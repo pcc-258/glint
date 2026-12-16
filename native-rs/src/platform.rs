@@ -357,6 +357,9 @@ pub fn permission_report(platform: &dyn Platform) -> serde_json::Value {
         "platform": platform.name(),
         "background_input": platform.supports_background_input(),
         "ui_ready": platform.ui_ready(),
+        // The helper's own build version, so a host can tell an outdated
+        // installed helper from a current one instead of guessing.
+        "helper_version": env!("CARGO_PKG_VERSION"),
     })
 }
 

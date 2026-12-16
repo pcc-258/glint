@@ -17,7 +17,7 @@ could do with it:
 
 These are load-bearing; changes to them are security changes:
 
-- **Per-app approval.** `authorizeApp` shows a modal dialog naming the application.
+- **Per-app approval.** `authorize_app` shows a modal dialog naming the application.
   Nothing reaches a window before a human confirms. Declining is remembered.
 - **Scoped by default is opt-in.** A scope, once set, is enforced in the native
   layer (`ScopeRegistry`), and out-of-scope actions fail with `OUT_OF_SCOPE`.

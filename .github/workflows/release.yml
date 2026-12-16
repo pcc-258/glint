@@ -49,6 +49,9 @@ jobs:
           mkdir -p "$STAGE/Contents/MacOS" "$STAGE/Contents/Resources"
           cp Glint "$STAGE/Contents/MacOS/Glint"
           cp native/Info.plist "$STAGE/Contents/Info.plist"
+          VERSION="$(node -p "require('./package.json').version")"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$STAGE/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $VERSION" "$STAGE/Contents/Info.plist"
           chmod +x "$STAGE/Contents/MacOS/Glint"
 
       - name: Sign with the stable designated requirement

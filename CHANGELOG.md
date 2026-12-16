@@ -1,5 +1,38 @@
 # Changes
 
+## 0.7.2
+
+Productization pass: make installs upgradeable and the demo safe to run on a
+real machine.
+
+### Fixed
+
+- **`npm run demo` could type into an existing TextEdit document.** The demo
+  launched TextEdit, pressed cmd+n, then picked "the first sizeable window" —
+  which, when TextEdit already had a document open, was that user document. It
+  typed the marker into it and pressed cmd+w, and the save prompt could write
+  the change back. The demo now creates a private temp file with a unique name,
+  opens only that file, verifies the text area holds the demo's own initial
+  text before typing, and closes via the window's AX close button + the sheet's
+  discard button. It never touches any other document, and it removes its temp
+  folder only after the window is confirmed closed.
+- **Upgrades kept the old helper.** `install-helper.mjs` decided "already
+  installed" purely from the code-signature requirement, so after a plugin
+  upgrade a correctly signed but older `/Applications/Glint.app` never got
+  replaced. The bundle now carries its real version (`CFBundleShortVersionString`
+  / `CFBundleVersion` stamped from `package.json` at build and release time —
+  it was hard-coded `0.1.0`), and the installer compares that version with the
+  plugin's, replacing the helper when it differs.
+- **No way to tell which helper build is running.** `permissions` and the socket
+  info file now report `helper_version` (the crate version), so a host or a
+  user can check the installed helper against the plugin.
+- **Stale protocol notes.** `native/README.md` still said only `permissions`
+  and `cursor_state` bypass the request queue (connections are concurrent and
+  all actions share one gate) and that `access_grant` "always shows the dialog"
+  (it records a grant on an explicit call; the dialog belongs to
+  `authorize_app`). `CONTRIBUTING.md` / `SECURITY.md` named the old Swift
+  symbols. `native-rs/README.md` test count updated.
+
 ## 0.7.1
 
 A correctness pass over what 0.7.0 exposed: token actions that skipped live

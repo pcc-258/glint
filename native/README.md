@@ -58,9 +58,10 @@ Errors:
 {"id": 2, "ok": false, "error": {"code": "OUT_OF_SCOPE", "message": "…"}}
 ```
 
-Requests are serialized: actions never interleave. Only `permissions` and
-`cursor_state` bypass the queue, so status polling cannot block behind a slow
-screenshot.
+Actions are serialized: actions never interleave. Connections are served
+concurrently (a second client is never starved by a host holding its connection
+open), while the actions inside them queue behind one gate, so a status poll
+does not have to open a second connection to be answered.
 
 ## Error codes
 
@@ -107,7 +108,7 @@ to skip the pixel conversion.
 | --- | --- |
 | `list_apps` | `query`, `running_only` |
 | `list_windows` | `pid`, `query`, `on_screen_only` |
-| `snapshot` | `window_id`, `max_elements`, `max_depth`, `query`, `tree_format` |
+| `snapshot` | `window_id`, `max_elements`, `max_depth`, `query`, `tree_format`, `since_previous`, `settle_ms` |
 | `screenshot` | `window_id` or `display_id`, `max_dimension` |
 | `zoom` | `window_id`, `x1 y1 x2 y2` |
 
@@ -162,7 +163,7 @@ user.
 | `scope` | `action: "app" \| "window" \| "clear"`, `app` or `window_id` |
 | `scope_status` | — |
 | `scope_windows` | scoped window list, or the full list when unscoped |
-| `access_grant` | `app` — always shows the dialog |
+| `access_grant` | `app` or `level: "machine"` — records the grant on an explicit human call |
 | `access_revoke` | `app` |
 
 Grants live in `~/Library/Application Support/DSH Computer Use/access.json`, mode

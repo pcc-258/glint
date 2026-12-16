@@ -47,12 +47,13 @@ user's real pointer and steal focus, which is the one thing this project exists 
 avoid.
 
 **Keep the scope check in the native layer.** A scope enforced only in the prompt
-is a suggestion. `ScopeRegistry.assertAllows` must stay on the path of every
-window- and process-scoped action.
+is a suggestion. `ScopeRegistry::assert_allows_window` / `assert_allows_pid` must
+stay on the path of every window- and process-scoped action.
 
-**Never silently grant access.** `authorizeApp` is the only place authority
-expands, and it must show the dialog. Do not add a path that marks an app allowed
-without human confirmation.
+**Never silently grant access.** `authorize_app` / `authorize_identity` in
+`access.rs` is the only place authority expands, and the dialog path must only
+record a grant a human actually chose. Do not add a path that marks an app
+allowed without confirmation.
 
 **Add a tool, not a flag.** Prefer one focused tool over adding boolean modes to an
 existing one; the model picks tools more reliably than it sets flags.

@@ -50,12 +50,31 @@ function packageVersion() {
   return JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')).version
 }
 
-/** Whether an installed bundle already satisfies the requirement. */
+/** The version of an installed Glint.app, from its Info.plist. */
+function installedBundleVersion(appPath = TARGET_APP) {
+  const plist = join(appPath, 'Contents', 'Info.plist')
+  if (!existsSync(plist)) return undefined
+  const r = spawnSync('/usr/libexec/PlistBuddy', ['-c', 'Print :CFBundleShortVersionString', plist], { encoding: 'utf8' })
+  return r.status === 0 ? r.stdout.trim() : undefined
+}
+
+/**
+ * Whether an installed bundle is current: right signature requirement *and*
+ * right version. Checking the version too matters after an upgrade: the
+ * plugin's package.json moves on, the installed /Applications/Glint.app from
+ * the previous release is still signed correctly, and an installer that only
+ * checked the signature would keep the stale helper forever.
+ */
 function installedIsValid() {
   if (!existsSync(TARGET_APP)) return false
   const result = spawnSync('codesign', ['-d', '-r-', TARGET_APP], { encoding: 'utf8' })
   const output = `${result.stdout}${result.stderr}`
-  return output.includes(`identifier "${BUNDLE_ID}"`)
+  if (!output.includes(`identifier "${BUNDLE_ID}"`)) return false
+  const wanted = packageVersion()
+  const have = installedBundleVersion()
+  // A dev checkout before this version stamping reports 0.1.0 or nothing: treat
+  // a missing/mismatched version as stale so the upgrade actually replaces it.
+  return have === wanted
 }
 
 function cpuArch() {
@@ -154,9 +173,12 @@ function buildFromSource() {
 // ---- main ------------------------------------------------------------------
 
 if (!forceDownload && !forceBuild && installedIsValid()) {
-  log(`==> ${TARGET_APP} is already installed with the stable signature; nothing to do.`)
+  log(`==> ${TARGET_APP} is already installed at v${installedBundleVersion()} with the stable signature; nothing to do.`)
   log('    Use --force-download or --force-build to replace it.')
   process.exit(0)
+}
+if (!forceDownload && !forceBuild && existsSync(TARGET_APP)) {
+  log(`==> installed ${TARGET_APP} is v${installedBundleVersion() ?? 'unknown'} but this plugin is v${packageVersion()}; updating.`)
 }
 
 let staged
