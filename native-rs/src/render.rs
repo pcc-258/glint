@@ -60,6 +60,20 @@ pub fn render_markdown(snapshot: &Snapshot, query: Option<&str>) -> String {
             };
             parts.push(format!("\"{trimmed}\""));
         }
+        // The value was previously only visible in the machine-readable element
+        // list, so a text field could change without the markdown re-read ever
+        // showing what it now reads. A `~` diff on a field is only useful if
+        // the new value is on the line.
+        if !element.value.is_empty() && element.value != element.label {
+            let flattened = element.value.replace('\n', " ");
+            let trimmed = if flattened.chars().count() > 160 {
+                let kept: String = flattened.chars().take(160).collect();
+                format!("{kept}…")
+            } else {
+                flattened
+            };
+            parts.push(format!("value=\"{trimmed}\""));
+        }
         if !element.actions.is_empty() {
             parts.push(format!(
                 "actions={}",
@@ -259,6 +273,16 @@ fn describe(element: &Element) -> String {
             flattened
         };
         parts.push(format!("\"{trimmed}\""));
+    }
+    if !element.value.is_empty() && element.value != element.label {
+        let flattened = element.value.replace('\n', " ");
+        let trimmed = if flattened.chars().count() > 160 {
+            let kept: String = flattened.chars().take(160).collect();
+            format!("{kept}…")
+        } else {
+            flattened
+        };
+        parts.push(format!("value=\"{trimmed}\""));
     }
     if !element.actions.is_empty() {
         parts.push(format!(

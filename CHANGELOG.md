@@ -1,5 +1,78 @@
 # Changes
 
+## 0.7.1
+
+A correctness pass over what 0.7.0 exposed: token actions that skipped live
+verification, a crop that failed on any rectangle touching the top edge, and
+an advertised `frontmost` flag that did not exist.
+
+### Added
+
+- **Real `frontmost` flag.** `glint_list_apps` promised a frontmost flag in its
+  description but never returned one. Running apps now carry `frontmost: true`
+  for the app in front (macOS `NSWorkspace.frontmostApplication`, Windows
+  `GetForegroundWindow`); installed-but-not-running apps carry `false`.
+- **`verify_token_live` shared by every token-addressed action.** `click`,
+  `mouse_move`, `drag`, `scroll`, `type_text`, `perform_action` and `set_value`
+  now all re-read the live element and fail with `STALE_TOKEN` if its role or
+  label changed; previously only `perform_action` did, and the others trusted
+  the snapshot's stored frame. The live frame is returned, so a control that
+  moved (animation, scroll) is addressed where it is now.
+
+### Fixed
+
+- **`glint_zoom` failed on any region touching the top edge.** `CGImageCreateWithImageInRect`
+  was declared with `*const CGRect` instead of a by-value `CGRect`. On arm64 a
+  four-double struct travels in vector registers, so the callee read garbage and
+  returned NULL whenever `y1 = 0` — exactly what the default (omit `x1..y2`)
+  produced. The FFI now passes the rect by value; every probe rectangle
+  (full window, y=0, x=0, small) crops correctly.
+- **`glint_zoom` defaults used points instead of screenshot pixels.** With the
+  schema saying coordinates are pixels, an omitted right/bottom edge defaulted
+  to the window's point size, cropping only the top-left quadrant on a 2x
+  display. Defaults are now `window.width * scale`; the response carries
+  `scale`.
+- **`glint_mouse_move` ignored an `element_token`.** It checked only for `x`
+  and re-centred the cursor when `x` was absent, so a token-addressed move
+  parked at the window centre. A token now goes through `resolve_target`.
+- **A `query`-filtered snapshot replaced the diff baseline.** The next full
+  read was diffed against the filtered rows, so every hidden row was reported
+  as `+` added. The store now keeps the last *unfiltered* tree per window as
+  the baseline; a filtered read is kept for its tokens but never becomes the
+  baseline.
+- **`settle_ms` missed state-only changes.** The settle signature included
+  only index/role/label/value, so a button becoming enabled or focus moving
+  did not count as a change. It now includes enabled, focused, actions and
+  the rounded frame.
+- **Element `value` was missing from the markdown tree and diffs.** The
+  markdown and diff rows only showed the label, so a text field could change
+  with no visible new value on the `~` line. Non-empty values (not equal to
+  the label) are now rendered as `value="…"`.
+- **A whole-display screenshot bypassed the active scope.** `glint_screenshot
+  display_id=…` shows every window on that monitor; it is now refused with
+  `OUT_OF_SCOPE` while a scope is active, and checks Screen Recording before
+  capturing like the window path.
+- **`glint_activate` and `glint_launch_app` skipped scope and authorization.**
+  Both now check the active scope and the approval tier; `launch_app` checks
+  them *before* starting the app when the app can be resolved ahead of time,
+  so an out-of-scope or declined app is refused without being launched.
+- **`glint_access` / `glint_scope` could launch a quit app as a side effect.**
+  Resolving an installed-but-not-running app by name used to call `launch`;
+  granting access, setting a scope, or revoking a grant now resolves the
+  installed app's identity without starting it (`resolve_app(query, false)`).
+- **An app scope locked out the app after a relaunch.** An app scope recorded
+  the pid it was set on; quitting and relaunching the app changed the pid and
+  every action was `OUT_OF_SCOPE`. App-scope checks now also match by bundle
+  id (`Scope::allows_identity`), and `glint_scope_windows` lists the relaunched
+  app's windows.
+- **`glint_set_value` used a different response shape** from every other
+  action (no `method`, `window_id`, `target_global`, `real_cursor_untouched`,
+  `user_active`); it now uses `action_report` like the rest.
+- **`glint_script` and the atomic tools share the same live token check**:
+  script steps are protocol calls, so a `click @3` inside a script now fails
+  with `STALE_TOKEN` when the control at that index changed between the
+  script's `snap` and the click, exactly as the atomic `glint_click` does.
+
 ## 0.7.0
 
 Multi-display correctness, plus three bugs that only showed up once scripts ran

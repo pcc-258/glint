@@ -93,6 +93,9 @@ try {
   const apps = await run('glint_list_apps', { running_only: true })
   check('apps listed', apps.value.count > 0, `count=${apps.value.count}`)
   check('renders as text', apps.content[0]?.type === 'text')
+  check('exactly one app is flagged frontmost',
+    apps.value.apps.filter((a) => a.frontmost === true).length === 1,
+    apps.value.apps.filter((a) => a.frontmost === true).map((a) => a.name).join(','))
 
   console.log('\nwindows')
   const windows = await run('glint_list_windows', {})
@@ -191,6 +194,31 @@ try {
       check('key posted', key.value.method === 'press_key')
     } else {
       console.log('  skipped click/key: Accessibility not granted')
+    }
+  }
+
+  console.log('\nscope enforcement')
+  {
+    // A token from outside the scoped window must be refused by token-addressed
+    // actions and by a whole-display screenshot while the scope is active.
+    const other = usable.find((w) => w.window_id !== target.window_id && w.pid !== target.pid)
+    if (other && accessibility && permissions.value.session_locked !== true) {
+      const probe = await run('glint_snapshot', { window_id: other.window_id, max_elements: 40, tree_format: 'elements' })
+      const element = (probe.value.elements ?? []).find((e) => e.element_index > 1 && e.actions?.length)
+      await run('glint_scope', { action: 'window', window_id: target.window_id })
+      if (element) {
+        let blocked = false
+        try { await run('glint_perform_action', { element_token: element.element_token, action: element.actions[0] }) }
+        catch (error) { blocked = error.code === 'OUT_OF_SCOPE' || /scoped to/u.test(error.message) }
+        check('perform_action refuses a token outside the scope', blocked)
+      }
+      let displayBlocked = false
+      try { await run('glint_screenshot', { display_id: windows.value.displays[0].display_id }) }
+      catch (error) { displayBlocked = error.code === 'OUT_OF_SCOPE' || /scoped to/u.test(error.message) }
+      check('display screenshot refused while scoped', displayBlocked)
+      await run('glint_scope', { action: 'clear' })
+    } else {
+      console.log('  skip  scope enforcement: no second window or accessibility unavailable')
     }
   }
 

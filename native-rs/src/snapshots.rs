@@ -53,6 +53,11 @@ pub struct SnapshotStore {
 struct StoreState {
     by_window: BTreeMap<(i32, i64), Snapshot>,
     by_id: BTreeMap<String, Snapshot>,
+    /// The last *unfiltered* element list per window: the only fair baseline
+    /// for a diff. A `query`-filtered snapshot is kept for tokens but must not
+    /// replace this, or the next full read would report every hidden row as
+    /// added.
+    baseline: BTreeMap<(i32, i64), Vec<Element>>,
     sequence: u64,
     last_invalidated: Vec<String>,
 }
@@ -71,20 +76,25 @@ impl SnapshotStore {
 
     /// Store a snapshot, invalidating whatever tree was held for that window.
     ///
-    /// Returns the elements of the snapshot it replaced, so the caller can render a
-    /// diff. Also leaves only the latest snapshot per window alive: an older tree is
+    /// Returns the previous *unfiltered* element list for the window (the diff
+    /// baseline), if any. `unfiltered` says whether this snapshot is the whole
+    /// window tree: only an unfiltered read may become the next diff baseline.
+    /// Also leaves only the latest snapshot per window alive: an older tree is
     /// exactly what makes a token point at a control that has moved.
-    pub fn put(&self, snapshot: Snapshot) -> Option<Vec<Element>> {
+    pub fn put(&self, snapshot: Snapshot, unfiltered: bool) -> Option<Vec<Element>> {
         let mut state = self.state.lock().unwrap();
         let key = (snapshot.pid, snapshot.window_id);
         let mut invalidated = Vec::new();
-        let mut replaced = None;
         if let Some(previous) = state.by_window.get(&key) {
             let previous_id = previous.id.clone();
             invalidated.push(previous_id.clone());
-            replaced = Some(previous.elements.clone());
             state.by_id.remove(&previous_id);
         }
+        let replaced = if unfiltered {
+            state.baseline.insert(key, snapshot.elements.clone())
+        } else {
+            None
+        };
         state.by_id.insert(snapshot.id.clone(), snapshot.clone());
         state.by_window.insert(key, snapshot);
         state.last_invalidated = invalidated;
@@ -197,10 +207,10 @@ mod tests {
     #[test]
     fn a_new_snapshot_invalidates_the_old_tokens() {
         let store = SnapshotStore::new();
-        assert!(store.put(snapshot("s000001", 7, 42, 3)).is_none());
+        assert!(store.put(snapshot("s000001", 7, 42, 3), true).is_none());
         assert!(store.resolve("s000001:2", Some(7), Some(42)).is_some());
 
-        let replaced = store.put(snapshot("s000002", 7, 42, 3));
+        let replaced = store.put(snapshot("s000002", 7, 42, 3), true);
         assert!(replaced.is_some(), "the previous elements come back for diffing");
         assert_eq!(store.last_invalidated(), vec!["s000001".to_string()]);
         assert!(store.resolve("s000001:2", None, None).is_none());
@@ -212,7 +222,7 @@ mod tests {
         let store = SnapshotStore::new();
         let mut snap = snapshot("s000001", 7, 42, 3);
         snap.max_depth = 12;
-        store.put(snap);
+        store.put(snap, true);
         let (element, depth) = store.resolve_in("s000001:1", Some(7), Some(42)).unwrap();
         assert_eq!(element.index, 1);
         assert_eq!(depth, 12);
@@ -220,9 +230,21 @@ mod tests {
     }
 
     #[test]
+    fn a_filtered_snapshot_does_not_replace_the_diff_baseline() {
+        let store = SnapshotStore::new();
+        store.put(snapshot("s000001", 7, 42, 5), true);
+        // A query-filtered read: kept for tokens, but the baseline is the full tree.
+        let filtered = snapshot("s000002", 7, 42, 2);
+        assert!(store.put(filtered, false).is_none(), "filtered reads never yield a diff baseline");
+        // The next unfiltered read still diffs against the full s000001 tree.
+        let next = store.put(snapshot("s000003", 7, 42, 5), true);
+        assert_eq!(next.unwrap().len(), 5, "baseline was the full tree, not the 2 filtered rows");
+    }
+
+    #[test]
     fn a_token_for_another_window_is_refused() {
         let store = SnapshotStore::new();
-        store.put(snapshot("s000001", 7, 42, 3));
+        store.put(snapshot("s000001", 7, 42, 3), true);
         assert!(store.resolve("s000001:2", Some(7), Some(43)).is_none());
         assert!(store.resolve("s000001:2", Some(8), None).is_none());
     }

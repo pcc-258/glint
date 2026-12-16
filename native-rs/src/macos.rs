@@ -150,7 +150,13 @@ extern "C" {
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
     /// A sub-rectangle of an existing image, for the zoom tool.
-    fn CGImageCreateWithImageInRect(image: *mut c_void, rect: *const CGRectNull) -> *mut c_void;
+    ///
+    /// `rect` is passed **by value**: CoreGraphics' signature takes a `CGRect`
+    /// struct, and on arm64 a four-double struct travels in the vector
+    /// registers. Declaring a pointer here made the callee read garbage and
+    /// return NULL for crops touching the top edge (y = 0) — the zoom tool
+    /// silently failed on exactly the rectangles the schema's defaults produce.
+    fn CGImageCreateWithImageInRect(image: *mut c_void, rect: CGRectNull) -> *mut c_void;
     fn CGWindowListCopyWindowInfo(option: u32, relative_to: u32) -> *mut c_void;
     fn CGWindowListCreateImage(
         bounds: *const c_void, option: u32, window_id: u32, image_option: u32,
@@ -1552,8 +1558,11 @@ pub fn helper_path() -> String {
 
 /// All running applications a human could approve.
 pub fn running_apps() -> Vec<AppInfo> {
-    
-    let all = objc2_app_kit::NSWorkspace::sharedWorkspace().runningApplications();
+    let workspace = objc2_app_kit::NSWorkspace::sharedWorkspace();
+    let frontmost_pid = workspace
+        .frontmostApplication()
+        .map(|app| app.processIdentifier());
+    let all = workspace.runningApplications();
     let mut result = Vec::new();
     for app in all.iter() {
         let bundle_id = app.bundleIdentifier().map(|id| id.to_string()).unwrap_or_default();
@@ -1561,12 +1570,14 @@ pub fn running_apps() -> Vec<AppInfo> {
             continue;
         }
         let name = app.localizedName().map(|name| name.to_string()).unwrap_or_else(|| bundle_id.clone());
+        let pid = app.processIdentifier();
         result.push(AppInfo {
             bundle_id,
             name,
             path: String::new(),
             running: true,
-            pid: Some(app.processIdentifier()),
+            pid: Some(pid),
+            frontmost: frontmost_pid == Some(pid),
         });
     }
     result.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
@@ -1607,6 +1618,7 @@ pub fn installed_apps() -> Vec<AppInfo> {
                 path: path.display().to_string(),
                 running: false,
                 pid: None,
+                frontmost: false,
             });
         }
     }
@@ -1868,7 +1880,7 @@ impl crate::platform::Platform for MacPlatform {
                 width: (right - left).max(1.0),
                 height: (bottom - top).max(1.0),
             };
-            let cropped = CGImageCreateWithImageInRect(image, &rect);
+            let cropped = CGImageCreateWithImageInRect(image, rect);
             CFRelease(image);
             if cropped.is_null() {
                 return Err(Error::operation("could not crop the requested region"));

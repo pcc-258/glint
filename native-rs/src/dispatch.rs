@@ -15,7 +15,7 @@
 //! outside its scope never causes a dialog, so a user's attention is only requested
 //! for actions that could actually proceed.
 
-use crate::access::authorize_app;
+use crate::access::{authorize_app, authorize_identity};
 use crate::cursor::CursorKind;
 use crate::params::Params;
 use crate::platform::{self, MouseButton, Window};
@@ -186,18 +186,100 @@ fn authorize(pid: i32, action: &str) -> Result<platform::AppIdentity, Error> {
     authorize_app(state().platform.as_ref(), &state().access, pid, action)
 }
 
+fn authorize_as(identity: platform::AppIdentity, action: &str) -> Result<platform::AppIdentity, Error> {
+    authorize_identity(state().platform.as_ref(), &state().access, identity, action)
+}
+
+/// Whether the active scope admits `pid` (and its bundle id, for an app scope).
+///
+/// An app scope recorded the pid it was set on. If the app was quit and
+/// relaunched during a long session the pid changed, and matching only the old
+/// pid would lock the agent out of the one app it was scoped to. When the scope
+/// names a bundle id, the current process's bundle id decides instead.
+fn scope_allows_pid(pid: i32, name: &str, action: &str) -> Result<(), Error> {
+    let Some(scope) = state().scopes.active() else { return Ok(()) };
+    if scope.kind == ScopeKind::App && !scope.bundle_id.is_empty() && pid != scope.pid {
+        let identity = state().platform.identify(pid);
+        if scope.allows_identity(pid, &identity.bundle_id) {
+            return Ok(());
+        }
+    }
+    state().scopes.assert_allows_pid(pid, name, action)
+}
+
+/// Scope check for an identity already resolved (possibly a not-yet-running app
+/// with pid -1, or a been-relaunched app whose pid changed).
+fn scope_allows_identity(identity: &platform::AppIdentity, action: &str) -> Result<(), Error> {
+    let Some(scope) = state().scopes.active() else { return Ok(()) };
+    if scope.kind == ScopeKind::App && !scope.bundle_id.is_empty()
+        && scope.allows_identity(identity.pid, &identity.bundle_id)
+    {
+        return Ok(());
+    }
+    state().scopes.assert_allows_pid(identity.pid, &identity.name, action)
+}
+
+/// Re-read a token's element from the live window and require that the control
+/// at its index still has the same role and label.
+///
+/// Returns the element with its *fresh* frame (the stored one may be stale
+/// after a scroll, animation or rebuild). Every token-addressed action runs
+/// this: a window that rebuilt its tree can put a different control at the same
+/// index, and silently clicking or typing into that control is the one failure
+/// mode that cannot be detected afterwards.
+fn verify_token_live(token: &str, window: &Window)
+    -> Result<(crate::platform::Element, usize), Error> {
+    let (element, depth) = state()
+        .snapshots
+        .resolve_in(token, Some(window.pid), Some(window.window_id))
+        .ok_or_else(|| Error::not_found(format!(
+            "element token \"{token}\" is not part of a live snapshot for this window; \
+             take a fresh snapshot"
+        )))?;
+    if let Ok(live) = state().platform.accessibility(window.window_id, element.index + 1, depth.max(1)) {
+        match live.iter().find(|candidate| candidate.index == element.index) {
+            Some(candidate) if candidate.role == element.role && candidate.label == element.label => {
+                // Still the same control. Prefer the live frame: it is what is on
+                // screen now (after scrolling or animation).
+                let fresh = if candidate.width > 0.0 && candidate.height > 0.0 {
+                    candidate.clone()
+                } else {
+                    element
+                };
+                return Ok((fresh, depth));
+            }
+            Some(candidate) => {
+                return Err(Error::new(
+                    "STALE_TOKEN",
+                    format!(
+                        "element {token} was {} \"{}\", but the window now reports {} \"{}\"; \
+                         take a fresh snapshot before acting",
+                        element.role, element.label, candidate.role, candidate.label
+                    ),
+                ));
+            }
+            None => {
+                return Err(Error::new(
+                    "STALE_TOKEN",
+                    format!(
+                        "element {token} is no longer in the window's accessibility tree; \
+                         take a fresh snapshot before acting"
+                    ),
+                ));
+            }
+        }
+    }
+    // The live tree could not be read right now; fall back to the stored element
+    // rather than pretending the token is stale.
+    Ok((element, depth))
+}
+
 /// Resolve a click target into a top-left global point plus a label to report.
 fn resolve_target(params: &Params, window: &Window, scale: f64)
     -> Result<(f64, f64, String), Error> {
     if let Some(token) = params.string("element_token") {
         if !token.is_empty() {
-            let element = state()
-                .snapshots
-                .resolve(&token, Some(window.pid), Some(window.window_id))
-                .ok_or_else(|| Error::not_found(format!(
-                    "element token \"{token}\" is not part of a live snapshot for this window; \
-                     take a fresh snapshot"
-                )))?;
+            let (element, _) = verify_token_live(&token, window)?;
             if element.width <= 0.0 || element.height <= 0.0 {
                 return Err(Error::invalid(format!(
                     "element {} reports an empty bounds; address it with screenshot pixels instead",
@@ -335,9 +417,18 @@ fn base64(bytes: &[u8]) -> String {
 
 /// A cheap fingerprint of an element list, for detecting that the tree settled.
 fn element_signature(elements: &[crate::platform::Element]) -> Vec<String> {
+    // Includes enabled/focused/actions and the frame (rounded to whole points):
+    // a button becoming enabled or a panel sliding in is a change the diff
+    // reports, so settle must wait for it too, not only for text changes.
     elements
         .iter()
-        .map(|e| format!("{}\u{1f}{}\u{1f}{}\u{1f}{}", e.index, e.role, e.label, e.value))
+        .map(|e| format!(
+            "{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{},{},{},{}",
+            e.index, e.role, e.label, e.value,
+            e.enabled, e.focused, e.actions.join(","),
+            e.x.round() as i64, e.y.round() as i64,
+            e.width.round() as i64, e.height.round() as i64,
+        ))
         .collect()
 }
 
@@ -476,18 +567,17 @@ fn snapshot(params: &Params) -> Result<Value, Error> {
         }
     }
     let truncated = elements.len() >= max_elements;
-    if let Some(query) = query.as_deref() {
-        if !query.is_empty() {
-            let needle = query.to_lowercase();
-            elements.retain(|element| {
-                let haystack = format!(
-                    "{} {} {} {} {}",
-                    element.label, element.value, element.role,
-                    element.role_description, element.subrole
-                ).to_lowercase();
-                haystack.contains(&needle)
-            });
-        }
+    let query_active = query.as_deref().map(|q| !q.is_empty()).unwrap_or(false);
+    if query_active {
+        let needle = query.as_deref().unwrap_or("").to_lowercase();
+        elements.retain(|element| {
+            let haystack = format!(
+                "{} {} {} {} {}",
+                element.label, element.value, element.role,
+                element.role_description, element.subrole
+            ).to_lowercase();
+            haystack.contains(&needle)
+        });
     }
 
     let id = state().snapshots.next_id();
@@ -505,10 +595,10 @@ fn snapshot(params: &Params) -> Result<Value, Error> {
         max_depth,
         previous: None,
     };
-    // What the previous read of this window looked like, if there was one and it
-    // was not filtered by a query (a filtered tree is not comparable to an
-    // unfiltered one).
-    let replaced = state().snapshots.put(snapshot.clone());
+    // Diff baseline: the previous *unfiltered* tree of this window. A filtered
+    // read is kept for its tokens but never becomes the baseline, so a later
+    // full read is not told every hidden row was "added".
+    let replaced = state().snapshots.put(snapshot.clone(), !query_active);
 
     let mut result = serde_json::json!({
         "snapshot_id": id,
@@ -580,6 +670,22 @@ fn snapshot(params: &Params) -> Result<Value, Error> {
 
 fn screenshot(params: &Params) -> Result<Value, Error> {
     if let Some(display_id) = params.int("display_id") {
+        // A display screenshot shows every app on that screen, which would step
+        // over a window or app scope: a scope is a real boundary, so it is
+        // refused while one is active rather than leaking the rest of the screen.
+        if let Some(scope) = state().scopes.active() {
+            return Err(Error::new(
+                "OUT_OF_SCOPE",
+                format!(
+                    "a whole-display screenshot includes windows outside the active scope ({} \"{}\"); \
+                     screenshot the scoped window, or clear the scope with glint_scope first",
+                    scope.kind.name(), scope.display_name
+                ),
+            ));
+        }
+        if !state().platform.screen_recording_granted() {
+            return Err(screen_recording_required());
+        }
         let capture = state().platform.capture_display(
             display_id as u32,
             params.int("max_dimension").map(|n| n as u32),
@@ -639,10 +745,14 @@ fn zoom(params: &Params) -> Result<Value, Error> {
         return Err(screen_recording_required());
     }
 
+    // Coordinates are screenshot pixels (the schema says so), so an omitted
+    // right/bottom edge must be the window's size in pixels, not in points: on a
+    // 2x display the point size would crop only the top-left quadrant.
+    let scale = scale_for(&window);
     let x1 = params.double("x1").unwrap_or(0.0);
     let y1 = params.double("y1").unwrap_or(0.0);
-    let x2 = params.double("x2").unwrap_or(window.width);
-    let y2 = params.double("y2").unwrap_or(window.height);
+    let x2 = params.double("x2").unwrap_or(window.width * scale);
+    let y2 = params.double("y2").unwrap_or(window.height * scale);
     if x2 <= x1 || y2 <= y1 {
         return Err(Error::invalid("zoom region must have positive width and height"));
     }
@@ -653,6 +763,7 @@ fn zoom(params: &Params) -> Result<Value, Error> {
         "region": { "x1": x1, "y1": y1, "x2": x2, "y2": y2 },
         "pixel_width": cropped.pixel_width,
         "pixel_height": cropped.pixel_height,
+        "scale": cropped.scale,
         "mime_type": "image/png",
         "data": base64(&cropped.png),
     }))
@@ -735,8 +846,9 @@ fn mouse_move(params: &Params) -> Result<Value, Error> {
     authorize(window.pid, "悬停")?;
     state().platform.overlay().show_badge(&window, "Glint 正在移动");
 
-    // A move with no coordinates re-centres the cursor on the window.
-    if params.double("x").is_none() {
+    // A move with no coordinates and no token re-centres the cursor on the window.
+    let has_token = params.string("element_token").map(|t| !t.is_empty()).unwrap_or(false);
+    if params.double("x").is_none() && !has_token {
         let center = (window.mid_x(), window.mid_y());
         state().platform.overlay().animate_to(
             center.0, center.1,
@@ -873,12 +985,7 @@ fn type_text(params: &Params) -> Result<Value, Error> {
     // not race with the target's own key handling.
     if let Some(token) = params.string("element_token") {
         if !token.is_empty() {
-            let element = state()
-                .snapshots
-                .resolve(&token, Some(window.pid), Some(window.window_id))
-                .ok_or_else(|| Error::not_found(format!(
-                    "element token \"{token}\" is not part of a live snapshot"
-                )))?;
+            let (element, _) = verify_token_live(&token, &window)?;
             if state().platform.insert_text(window_id, element.index, &text)? {
                 return Ok(action_report("type_text", &window,
                     (element.mid_x(), element.mid_y()), serde_json::json!({
@@ -926,7 +1033,7 @@ fn press_key(params: &Params) -> Result<Value, Error> {
         .as_ref()
         .map(|window| window.owner.clone())
         .unwrap_or_else(|| format!("pid {}", target.pid));
-    state().scopes.assert_allows_pid(target.pid, &name, "this action")?;
+    scope_allows_pid(target.pid, &name, "this action")?;
     authorize(target.pid, "发送快捷键")?;
     guard_against_secure_input()?;
     if let Some(window) = &target.window {
@@ -973,7 +1080,7 @@ fn hold_key(params: &Params) -> Result<Value, Error> {
         .as_ref()
         .map(|window| window.owner.clone())
         .unwrap_or_else(|| format!("pid {}", target.pid));
-    state().scopes.assert_allows_pid(target.pid, &name, "this action")?;
+    scope_allows_pid(target.pid, &name, "this action")?;
     authorize(target.pid, "按住按键")?;
     let chord = chord_from(params)?;
     let down = params.bool("down").unwrap_or(true);
@@ -1077,54 +1184,13 @@ fn perform_action(params: &Params) -> Result<Value, Error> {
         }
     }
 
-    let element = state()
-        .snapshots
-        .resolve(&token, None, None)
-        .ok_or_else(|| Error::not_found(format!(
-            "element token \"{token}\" is not part of a live snapshot"
-        )))?;
     let (_, pid, window_id) = token_owner(&token)
         .ok_or_else(|| Error::not_found(format!("element token \"{token}\" has no owner")))?;
-
-    // Live re-verify: the element at this index may now be a different control
-    // (the app rebuilt its tree). Re-read the current element at the same index
-    // and require the role and label to still match. If it drifted, re-align the
-    // token against the live tree, and fail if it truly cannot be found.
-    // Walk with the depth cap the snapshot was taken with, so the same element
-    // lands on the same reported index (a different cap can add or drop rows).
-    let depth_cap = state()
-        .snapshots
-        .resolve_in(&token, None, None)
-        .map(|(_, depth)| depth)
-        .unwrap_or(25);
-    let live = state().platform.accessibility(window_id, element.index + 1, depth_cap.max(1))?;
-    let current = live.iter().find(|candidate| candidate.index == element.index);
-    match current {
-        Some(candidate)
-            if candidate.role == element.role && candidate.label == element.label =>
-        {
-            // Still the same control: safe to act.
-        }
-        Some(candidate) => {
-            return Err(Error::new(
-                "STALE_TOKEN",
-                format!(
-                    "element {token} was {} \"{}\", but the window now reports {} \"{}\"; \
-                     take a fresh snapshot before acting",
-                    element.role, element.label, candidate.role, candidate.label
-                ),
-            ));
-        }
-        None => {
-            return Err(Error::new(
-                "STALE_TOKEN",
-                format!(
-                    "element {token} is no longer in the window's accessibility tree; \
-                     take a fresh snapshot before acting"
-                ),
-            ));
-        }
-    }
+    let window = state()
+        .platform
+        .find_window(window_id)?
+        .ok_or_else(|| Error::not_found(format!("window {window_id} is gone; list windows again")))?;
+    let (element, _) = verify_token_live(&token, &window)?;
 
     state().platform.perform_action(window_id, element.index, &action).map_err(|error| {
         Error::operation(format!(
@@ -1172,29 +1238,32 @@ fn set_value(params: &Params) -> Result<Value, Error> {
         }
     }
 
-    let element = state()
-        .snapshots
-        .resolve(&token, None, None)
-        .ok_or_else(|| Error::not_found(format!(
-            "element token \"{token}\" is not part of a live snapshot"
-        )))?;
-    let (_snapshot, pid, window_id) = token_owner(&token)
+    let (_, pid, window_id) = token_owner(&token)
         .ok_or_else(|| Error::not_found(format!("element token \"{token}\" has no owner")))?;
+    let window = state()
+        .platform
+        .find_window(window_id)?
+        .ok_or_else(|| Error::not_found(format!("window {window_id} is gone; list windows again")))?;
+    let (element, _) = verify_token_live(&token, &window)?;
 
     state().platform.set_value(window_id, element.index, &value)?;
-    Ok(serde_json::json!({
+    let extra = serde_json::json!({
         "element_token": token,
         "value": value,
         "role": element.role,
         "pid": pid,
         "delivered_via": "accessibility:set value",
-    }))
+    });
+    Ok(action_report("set_value", &window, (element.mid_x(), element.mid_y()), extra))
 }
 
 // ---- applications -----------------------------------------------------------
 
 fn activate(params: &Params) -> Result<Value, Error> {
     let pid = params.require_int("pid")? as i32;
+    let identity = state().platform.identify(pid);
+    scope_allows_pid(pid, &identity.name, "this action")?;
+    authorize(pid, "切到前台")?;
     let name = state().platform.activate(pid)?;
     Ok(serde_json::json!({ "pid": pid, "name": name, "activated": true }))
 }
@@ -1212,7 +1281,18 @@ fn raise_window(params: &Params) -> Result<Value, Error> {
 fn launch_app(params: &Params) -> Result<Value, Error> {
     let identifier = params.require_string("app")?;
     let activate = params.bool("activate").unwrap_or(false);
+    // Check scope and authorization *before* launching when the app can be
+    // named ahead of time (running, or installed by name/bundle id): an
+    // out-of-scope or declined app must not be started as a side effect of
+    // being refused. An absolute path that is not in the installed list falls
+    // back to the post-launch check.
+    if let Ok(identity) = resolve_app(&identifier, false) {
+        scope_allows_identity(&identity, "this action")?;
+        authorize_as(identity, "启动应用")?;
+    }
     let identity = state().platform.launch(&identifier, activate)?;
+    scope_allows_identity(&identity, "this action")?;
+    authorize(identity.pid, "启动应用")?;
     let windows = state().platform.list_windows(Some(identity.pid), true)?;
     Ok(serde_json::json!({
         "bundle_id": identity.bundle_id,
@@ -1351,7 +1431,7 @@ fn scope_set(params: &Params) -> Result<Value, Error> {
 
     if action == "app" {
         let query = params.require_string("app")?;
-        let identity = resolve_app(&query)?;
+        let identity = resolve_app(&query, false)?;
         authorize(identity.pid, "把操作范围限定到")?;
         let scope = Scope {
             kind: ScopeKind::App,
@@ -1408,8 +1488,21 @@ fn scope_windows(params: &Params) -> Result<Value, Error> {
     let Some(scope) = state().scopes.active() else {
         return list_windows(params);
     };
-    let mut windows = state().platform.list_windows(Some(scope.pid), false)?;
-    windows.retain(|window| scope.allows_window(window));
+    // An app scope can follow a relaunch to a new pid, so fetch all windows
+    // when the scope names a bundle id rather than filtering by the stale pid.
+    let mut windows = if scope.kind == ScopeKind::App && !scope.bundle_id.is_empty() {
+        state().platform.list_windows(None, false)?
+    } else {
+        state().platform.list_windows(Some(scope.pid), false)?
+    };
+    windows.retain(|window| {
+        if scope.allows_window(window) {
+            return true;
+        }
+        scope.kind == ScopeKind::App
+            && !scope.bundle_id.is_empty()
+            && scope.allows_identity(window.pid, &state().platform.identify(window.pid).bundle_id)
+    });
     if let Some(query) = params.string("query") {
         let needle = query.to_lowercase();
         if !needle.is_empty() {
@@ -1437,7 +1530,13 @@ fn scope_windows(params: &Params) -> Result<Value, Error> {
 /// can type. A whole component of a bundle id, or a whole word of a name, is a much
 /// stronger signal than a substring, so it is tried first and the ambiguity check is
 /// only applied within the strongest tier that matched anything.
-fn resolve_app(query: &str) -> Result<platform::AppIdentity, Error> {
+/// Resolve an app name/bundle id to a *running* application.
+///
+/// `launch` controls whether an installed-but-not-running app may be started as
+/// a side effect. Granting access or setting a scope must not launch anything —
+/// a user clicking "allow this app" is not asking for it to be opened — so those
+/// callers pass `false` and operate on the installed app's identity directly.
+fn resolve_app(query: &str, launch: bool) -> Result<platform::AppIdentity, Error> {
     let needle = query.to_lowercase();
     let running = state().platform.running_apps();
     if let Some(found) = pick(&running, &needle) {
@@ -1445,8 +1544,16 @@ fn resolve_app(query: &str) -> Result<platform::AppIdentity, Error> {
     }
     let installed = state().platform.installed_apps();
     if let Some(found) = pick(&installed, &needle) {
-        // Not running yet: launch it in the background, then identify by pid.
-        return state().platform.launch(&found.bundle_id, false);
+        if launch {
+            // Not running yet: launch it in the background, then identify by pid.
+            return state().platform.launch(&found.bundle_id, false);
+        }
+        return Ok(platform::AppIdentity {
+            pid: -1,
+            bundle_id: found.bundle_id,
+            name: found.name,
+            approvable: true,
+        });
     }
     Err(Error::not_found(format!(
         "no application matches \"{query}\"; call glint_list_apps to see the installed apps"
@@ -1464,7 +1571,7 @@ fn access_grant(params: &Params) -> Result<Value, Error> {
         return Ok(state().access.snapshot());
     }
     let query = params.require_string("app")?;
-    let identity = resolve_app(&query)?;
+    let identity = resolve_app(&query, false)?;
     state().access.allow_app(&identity.bundle_id, &identity.name);
     Ok(state().access.snapshot())
 }
@@ -1472,9 +1579,12 @@ fn access_grant(params: &Params) -> Result<Value, Error> {
 fn access_revoke(params: &Params) -> Result<Value, Error> {
     if let Some(query) = params.string("app") {
         if !query.is_empty() {
-            let identity = state().platform.identify(
-                resolve_app(&query).map(|identity| identity.pid).unwrap_or(-1),
-            );
+            // Resolve the bundle id from the running or installed app without
+            // launching anything: revoking a grant must never start the app.
+            let identity = match resolve_app(&query, false) {
+                Ok(identity) => identity,
+                Err(_) => state().platform.identify(-1),
+            };
             state().access.revoke_app(&identity.bundle_id);
             return Ok(state().access.snapshot());
         }
@@ -1499,6 +1609,7 @@ mod tests {
             path: String::new(),
             running: true,
             pid: Some(1),
+            frontmost: false,
         }
     }
 

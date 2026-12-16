@@ -17,7 +17,10 @@ pub struct State {
     pub scopes: Arc<ScopeRegistry>,
     pub snapshots: SnapshotStore,
     pub cursor: Mutex<CursorPreferences>,
-    /// The scale of the most recent capture, used to convert pixel coordinates.
+    /// The scale of the most recent capture. Kept only as a fallback for a
+    /// platform whose `window_scale` cannot answer; per-window scale is the
+    /// rule, because a capture of one window must not change how pixel
+    /// coordinates map for another.
     pub last_scale: Mutex<f64>,
 }
 

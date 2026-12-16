@@ -783,6 +783,16 @@ impl crate::platform::Platform for WindowsPlatform {
         // Windows has no "running applications" list; the closest real signal is
         // the set of processes that own a visible top-level window.
         let mut apps: Vec<AppInfo> = Vec::new();
+        let foreground = unsafe {
+            let hwnd = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
+            if hwnd.0.is_null() {
+                None
+            } else {
+                let mut pid: u32 = 0;
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                Some(pid as i32)
+            }
+        };
         for window in enumerate_raw(None) {
             if !window.visible || window.title.is_empty() {
                 continue;
@@ -797,6 +807,7 @@ impl crate::platform::Platform for WindowsPlatform {
                 path: String::new(),
                 running: true,
                 pid: Some(window.pid),
+                frontmost: foreground == Some(window.pid),
             });
         }
         apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));

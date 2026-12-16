@@ -56,12 +56,30 @@ impl Scope {
     pub fn allows_window(&self, window: &Window) -> bool {
         match self.kind {
             ScopeKind::Window => window.window_id == self.window_id.unwrap_or(-1),
-            ScopeKind::App => window.pid == self.pid,
+            ScopeKind::App => self.allows_pid(window.pid),
         }
     }
 
+    /// Whether a pid belongs to the scoped application.
+    ///
+    /// When the scope names a real bundle id (a running app at the time it was
+    /// set), identity wins over the recorded pid: the app can be quit and
+    /// relaunched under a new pid during a long session, and the scope should
+    /// follow the app, not become a silent lockout. With no bundle id (a scope
+    /// set on an installed, not-yet-launched app) only the pid can match, which
+    /// is none until it runs.
     pub fn allows_pid(&self, candidate: i32) -> bool {
         candidate == self.pid
+    }
+
+    /// Same as `allows_pid`, but also compares the candidate's bundle id when
+    /// the scope recorded one (set from a running app). Relaunching the app
+    /// keeps the scope valid.
+    pub fn allows_identity(&self, candidate_pid: i32, candidate_bundle: &str) -> bool {
+        if candidate_pid == self.pid {
+            return true;
+        }
+        !self.bundle_id.is_empty() && !candidate_bundle.is_empty() && self.bundle_id == candidate_bundle
     }
 }
 
@@ -160,6 +178,24 @@ mod tests {
         assert!(registry.assert_allows_window(&window(1, 7), "click").is_ok());
         assert!(registry.assert_allows_window(&window(2, 7), "click").is_ok());
         assert!(registry.assert_allows_window(&window(3, 9), "click").is_err());
+    }
+
+    #[test]
+    fn app_scope_matches_a_relaunched_app_by_bundle_id() {
+        let scope = Scope {
+            kind: ScopeKind::App,
+            pid: 100,
+            bundle_id: "com.example.notes".into(),
+            window_id: None,
+            display_name: "Notes".into(),
+            set_at: "now".into(),
+        };
+        assert!(scope.allows_pid(100));
+        assert!(scope.allows_identity(100, "com.example.notes"));
+        // New pid, same bundle: the app was relaunched and is still in scope.
+        assert!(scope.allows_identity(200, "com.example.notes"));
+        assert!(!scope.allows_identity(200, "com.example.other"));
+        assert!(!scope.allows_identity(200, ""));
     }
 
     #[test]

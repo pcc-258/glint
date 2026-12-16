@@ -134,6 +134,10 @@ pub struct AppInfo {
     pub path: String,
     pub running: bool,
     pub pid: Option<i32>,
+    /// Whether this is the application the user currently has in front.
+    /// `glint_list_apps` promised a frontmost flag in its description but never
+    /// had one; this is the real signal.
+    pub frontmost: bool,
 }
 
 impl AppInfo {
@@ -144,6 +148,7 @@ impl AppInfo {
             "path": self.path,
             "running": self.running,
             "pid": self.pid,
+            "frontmost": self.frontmost,
         })
     }
 }

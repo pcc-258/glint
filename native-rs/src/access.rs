@@ -307,7 +307,13 @@ impl AccessRegistry {
 /// the model to stop rather than retry.
 pub fn authorize_app(platform: &dyn Platform, registry: &AccessRegistry,
                      pid: i32, action: &str) -> Result<AppIdentity, Error> {
-    let identity = platform.identify(pid);
+    authorize_identity(platform, registry, platform.identify(pid), action)
+}
+
+/// The same gate for an identity already in hand (for example an installed app
+/// that is not running yet, so it has no pid to identify by).
+pub fn authorize_identity(platform: &dyn Platform, registry: &AccessRegistry,
+                          identity: AppIdentity, action: &str) -> Result<AppIdentity, Error> {
     if !identity.approvable {
         return Err(Error::permission(format!(
             "{action} targets {}, which is not an app that can be authorized",
