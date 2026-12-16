@@ -255,6 +255,20 @@ pub trait Platform {
         -> Result<Capture, Error>;
     /// The union of every display, in top-left global points.
     fn screens_union(&self) -> serde_json::Value;
+    /// Screenshot pixels per global point for one window, in the coordinate
+    /// space the list and accessibility APIs use.
+    ///
+    /// This is a property of the window's display, not of the last screenshot:
+    /// pixel coordinates belong to the window they were measured in, so a
+    /// capture of another window on another display must not change how they
+    /// map. The default is 1.0; macOS overrides it per display.
+    fn window_scale(&self, _window: &Window) -> f64 {
+        1.0
+    }
+    /// One entry per display, in the same coordinate space as windows.
+    fn list_displays(&self) -> Vec<serde_json::Value> {
+        Vec::new()
+    }
     fn accessibility(&self, window_id: i64, max_elements: usize, max_depth: usize)
         -> Result<Vec<Element>, Error>;
     fn perform_action(&self, window_id: i64, element_index: usize, action: &str) -> Result<(), Error>;

@@ -1,5 +1,59 @@
 # Changes
 
+## 0.7.0
+
+Multi-display correctness, plus three bugs that only showed up once scripts ran
+many actions in a row.
+
+### Added
+
+- **Per-window scale and a display list.** `glint_list_windows` reports each
+  window's own pixel `scale` and a `displays` array (id, bounds in top-left
+  global points, `main`, scale). Window screenshots and snapshots carry `scale`
+  too, and every action response already has the numbers the model needs.
+- **Display screenshots.** `glint_screenshot display_id=<id>` captures one
+  whole monitor (desktop, dock and windows) instead of the whole virtual desktop,
+  so multi-monitor work can look at a screen without stitching. The id comes
+  from `glint_list_windows` → `displays`.
+- **`shot` in `glint_script`.** Saves a window screenshot to disk and reports its
+  path/size in the transcript, for checking a render mid-script without making
+  the whole transcript an image.
+- **`ScrollItem` on Windows** (`scroll_to_visible`) so token clicks can scroll an
+  off-screen item into view, and `list_displays`/`window_scale` on Windows
+  (1.0 everywhere: the process is per-monitor DPI aware, so capture pixels are
+  physical pixels).
+
+### Fixed
+
+- **Window pixel coordinates no longer depend on the last screenshot.** `scale`
+  was a single process-wide last-capture value, so screenshotting a 1x window
+  changed how pixel x,y mapped for a 2x window (and vice versa) on a
+  mixed-scale multi-monitor setup. Scale is now per window, read from its own
+  display; the last-capture value is only a fallback.
+- **Display capture on macOS actually works.** `initWithDisplay:includingWindows:`
+  with an empty window list is rejected by ScreenCaptureKit on current macOS
+  ("failed to start stream"); display capture now uses
+  `initWithDisplay:excludingWindows:` with an empty list. Its scale comes from
+  Core Graphics, the same source `window_scale` reads, so a display screenshot
+  and a window screenshot agree on what a pixel means.
+- **`perform_action` / `set_value` ignored the active scope.** They authorized
+  the token's app but never called `assert_allows_window`, so a token from
+  outside the scoped window could still be pressed or written. Both now enforce
+  the same `OUT_OF_SCOPE` limit as clicks.
+- **`hold_key` ignored the active scope.** A held key on an app outside the
+  scope went through; it now checks the scope like `press_key`.
+- **Live token verification could read the wrong rows.** `perform_action`
+  re-read the tree with a hard-coded `max_depth` of 64 instead of the snapshot's
+  own depth cap, so a snapshot taken with a smaller `max_depth` could land on a
+  different reported index. The snapshot now records its `max_depth` and the
+  verify walk uses it.
+- **A token click after `AXScrollToVisible` used the pre-scroll frame.**
+  Scrolling an element into view can move it; the helper now re-reads the live
+  element's frame after a successful scroll and clicks the updated centre.
+- **`perform_action` did not report the target window when `window_id` was
+  omitted**, so the response lacked the badge/cursor position fields; it now
+  falls back to the token's own window.
+
 ## 0.6.0
 
 The Code-Act half of the 0.5.0 design pass, now actually built: a single

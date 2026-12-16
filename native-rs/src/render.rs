@@ -335,6 +335,7 @@ mod tests {
             window_height: 600.0,
             elements,
             truncated: false,
+            max_depth: 25,
             previous: None,
         }
     }

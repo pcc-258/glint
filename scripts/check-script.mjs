@@ -53,6 +53,10 @@ console.log('parser')
   check('wait ms', program[4].ms === 300)
 }
 {
+  const program = parseScript('snap 100\nshot max=800 path=/tmp/x.png')
+  check('shot parses with max and path', program[1].command === 'shot' && program[1].max_dimension === 800 && program[1].path === '/tmp/x.png')
+}
+{
   const program = parseScript('repeat 3 {\n  key down\n}\nif changed {\n  log yes\n} else {\n  log no\n}')
   check('repeat block parsed', program[0].type === 'repeat' && program[0].count === 3 && program[0].body.length === 1)
   check('if/else parsed', program[1].type === 'if' && program[1].cond === 'changed' && program[1].thenBody.length === 1 && program[1].elseBody.length === 1)

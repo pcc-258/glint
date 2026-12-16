@@ -194,16 +194,26 @@ pub fn capture_display(display_id: u32, max_dimension: Option<u32>) -> Result<Ca
     };
 
     unsafe {
-        // A display filter captures that screen, minus the windows the user would
-        // not see in a screenshot anyway. `including` keeps the desktop and dock
-        // out, which is what a "screenshot this monitor" request means.
-        let filter = SCContentFilter::initWithDisplay_includingWindows(
+        // `excludingWindows` with an empty list is "the whole display": desktop,
+        // dock and every window on it. The `includingWindows` form with an empty
+        // list is rejected by ScreenCaptureKit ("failed to start stream") on
+        // current macOS — a filter that includes no windows captures nothing.
+        let filter = SCContentFilter::initWithDisplay_excludingWindows(
             SCContentFilter::alloc(),
             &display,
             &objc2_foundation::NSArray::new(),
         );
         let configuration = SCStreamConfiguration::new();
-        let scale = filter.pointPixelScale() as f64;
+        // The display's own scale from Core Graphics, not `filter.pointPixelScale()`:
+        // the filter's number disagrees with `window_scale` and the window list on
+        // current macOS (it can report 2 for a 1x display), which would make a
+        // display screenshot and a window screenshot disagree on pixel coordinates.
+        // CG is the same source `window_scale` reads, so the two always agree.
+        let scale = macos::display_scale(display_id)
+            .unwrap_or_else(|| {
+                let fallback = filter.pointPixelScale() as f64;
+                if fallback > 0.0 { fallback } else { 1.0 }
+            });
         let frame = display.frame();
         let mut width = (frame.size.width * scale).round() as u32;
         let mut height = (frame.size.height * scale).round() as u32;

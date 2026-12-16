@@ -81,7 +81,8 @@ Commands: \`snap\` (window, \`settle=\`, \`max=\`, \`depth=\`, \`query=\`, \`ful
 (\`@N\` | token | \`x,y\`, with \`button=\`, \`count=\`, \`mods=\`), \`move\`, \`type\` (optional
 target then quoted text), \`key\` (chord, \`times=\`), \`hold\` (\`down=false\` to release),
 \`scroll\` (direction or \`dx=\`/\`dy=\`, \`amount=\`, \`at=\`), \`drag\` (from to, \`dur=\`),
-\`press\` (token or @N, \`action=\`), \`set\` (token or @N, value), \`wait\` ms, \`log\` text.
+\`press\` (token or @N, \`action=\`), \`set\` (token or @N, value), \`shot\` (saves a PNG),
+\`wait\` ms, \`log\` text.
 \`repeat N { ... }\` and \`if changed { ... } else { ... }\` work inside a script; a
 \`snap\` after an action reports whether the tree changed. Single one-off
 observations and actions can still use the atomic tools — both share the same
@@ -119,6 +120,12 @@ Use screenshot pixels when the tree is empty or misleading (Electron apps,
 canvas surfaces, games). Pixel coordinates are always **screenshot pixels of the
 window you screenshotted**, origin top-left; the screenshot response tells you
 the exact pixel size, so take a fresh screenshot after any resize.
+
+**Multiple displays.** \`glint_list_windows\` returns every window with its own
+\`scale\` (screenshot pixels per point for its display), and a \`displays\` list
+with each display's id, bounds and scale. Pixel coordinates for a window always
+use that window's scale, whatever was screenshotted last. To see a whole monitor
+at once, call \`glint_screenshot\` with \`display_id\` from that list.
 
 Before an action on a token, the helper re-reads that element and checks it is
 still the same role and label. If the window rebuilt its tree and the index now
@@ -248,7 +255,7 @@ export async function apply(ctx, config = {}) {
 
   async function imageTool(args, exec, method) {
     const params = method === 'screenshot'
-      ? pick(args, ['window_id', 'max_dimension'])
+      ? pick(args, ['window_id', 'display_id', 'max_dimension'])
       : pick(args, ['window_id', 'x1', 'y1', 'x2', 'y2'])
     const result = await call(method, params, exec)
     const data = result.data
@@ -260,7 +267,7 @@ export async function apply(ctx, config = {}) {
     const dir = screenshotDir()
     await mkdir(dir, { recursive: true })
     const stamp = new Date().toISOString().replace(/[:.]/gu, '-').replace('T', '_').replace('Z', '')
-    const file = join(dir, `${method}-${result.window_id ?? 'display'}-${stamp}.png`)
+    const file = join(dir, `${method}-${result.window_id ?? result.display_id ?? 'display'}-${stamp}.png`)
     await writeFile(file, bytes)
 
     const store = attachments()
@@ -424,6 +431,7 @@ export async function apply(ctx, config = {}) {
         max_steps: args.max_steps,
         timeout_ms: args.timeout_ms,
         signal: exec?.signal,
+        shot_dir: screenshotDir(),
         call: (method, params) => call(method, params, exec),
       })
     },

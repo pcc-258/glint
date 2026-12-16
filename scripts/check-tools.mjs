@@ -163,6 +163,20 @@ try {
       check('falls back to a file path without an attachment store',
         typeof shot.value.file === 'string' && shot.value.file.endsWith('.png'), shot.value.file)
     }
+    check('reports the window\'s own pixel scale', typeof shot.value.scale === 'number' && shot.value.scale > 0,
+      `scale=${shot.value.scale}`)
+    // Multi-display: every window must be listed with its own display scale, and a
+    // whole-display capture must work by display id.
+    check('windows carry their display scale', windows.value.windows.every((w) => typeof w.scale === 'number' && w.scale > 0))
+    check('displays are listed', Array.isArray(windows.value.displays) && windows.value.displays.length > 0,
+      JSON.stringify(windows.value.displays))
+    const display = windows.value.displays.find((d) => d.main) ?? windows.value.displays[0]
+    if (display) {
+      const displayShot = await run('glint_screenshot', { display_id: display.display_id, max_dimension: 800 })
+      check('display capture works by display_id', typeof displayShot.value.pixel_width === 'number'
+        && displayShot.value.pixel_width > 1 && displayShot.value.display_id === display.display_id,
+        `${displayShot.value.pixel_width}x${displayShot.value.pixel_height}`)
+    }
   }
 
   if (mutating) {

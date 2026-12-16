@@ -204,6 +204,12 @@ captured, origin top-left.
 **Observation** — `glint_list_apps`, `glint_list_windows`, `glint_snapshot`,
 `glint_screenshot`, `glint_zoom`
 
+`glint_list_windows` reports each window's own pixel `scale` and a `displays`
+list (id, bounds, main flag, scale); `glint_screenshot display_id=<id>` captures a
+whole monitor. Window pixel coordinates always use that window's own scale, so a
+mixed-scale multi-monitor setup no longer depends on which window was
+screenshotted last.
+
 **Actions** — `glint_click`, `glint_double_click`, `glint_right_click`,
 `glint_mouse_move`, `glint_drag`, `glint_scroll`, `glint_type_text`,
 `glint_press_key`, `glint_hold_key`, `glint_perform_action`, `glint_set_value`
@@ -310,8 +316,6 @@ Swift-plus-C++ Windows attempt were replaced, not supplemented.
 - Some apps ignore posted events even when delivery succeeds. Try
   `glint_perform_action` on the element, then `glint_activate` as a last resort.
 - Electron and Catalyst trees can be wrong or empty; cross-check with a screenshot.
-- Mixed-scale multi-monitor setups resolve coordinates by the display holding most
-  of the window.
 - Intel Macs: pass `--universal` to `scripts/build-native.sh` to build both slices,
   or `cargo build --release --target x86_64-apple-darwin` for one.
 - Pre-1.0. The socket protocol is stable enough to build against but may change.

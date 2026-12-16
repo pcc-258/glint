@@ -171,13 +171,15 @@ fn require_window(window_id: i64) -> Result<Window, Error> {
         .ok_or_else(|| Error::not_found(format!("window {window_id} is gone; list windows again")))
 }
 
-/// Pixels per point for a window.
+/// Pixels per point for a window, from its own display.
 ///
-/// A capture records the authoritative value. Before any capture, Retina (2.0) is
-/// assumed: it is the common case, and a guess that is too high maps a pixel
-/// coordinate nearer the origin, never outside the window.
-fn scale_for(_window: &Window) -> f64 {
-    *state().last_scale.lock().unwrap()
+/// Coordinates in pixels always belong to the window that was screenshotted: a
+/// capture of another window (or on another display) must not change how x,y map
+/// for this window. The platform answers per window; the stored last-capture
+/// scale is only a fallback for a platform that cannot.
+fn scale_for(window: &Window) -> f64 {
+    let scale = state().platform.window_scale(window);
+    if scale > 0.0 { scale } else { *state().last_scale.lock().unwrap() }
 }
 
 fn authorize(pid: i32, action: &str) -> Result<platform::AppIdentity, Error> {
@@ -339,6 +341,18 @@ fn element_signature(elements: &[crate::platform::Element]) -> Vec<String> {
         .collect()
 }
 
+/// Enrich one window's JSON with its display's pixel scale, so the model can
+/// convert screenshot pixels without taking a capture first.
+fn window_json(window: &Window) -> serde_json::Value {
+    let mut entry = platform::window_to_json(window);
+    entry["scale"] = serde_json::json!(state().platform.window_scale(window));
+    entry
+}
+
+fn windows_json(windows: &[Window]) -> Vec<serde_json::Value> {
+    windows.iter().map(window_json).collect()
+}
+
 // ---- observation ------------------------------------------------------------
 
 fn request_permissions(params: &Params) -> Result<Value, Error> {
@@ -421,10 +435,11 @@ fn list_windows(params: &Params) -> Result<Value, Error> {
         }
     }
     Ok(serde_json::json!({
-        "windows": windows.iter().map(platform::window_to_json).collect::<Vec<_>>(),
+        "windows": windows_json(&windows),
         "count": windows.len(),
         "coordinate_space": "top-left global points; screens union origin",
         "screens_union": state().platform.screens_union(),
+        "displays": state().platform.list_displays(),
     }))
 }
 
@@ -487,6 +502,7 @@ fn snapshot(params: &Params) -> Result<Value, Error> {
         window_height: window.height,
         elements,
         truncated,
+        max_depth,
         previous: None,
     };
     // What the previous read of this window looked like, if there was one and it
@@ -506,6 +522,7 @@ fn snapshot(params: &Params) -> Result<Value, Error> {
             "x": window.x, "y": window.y,
             "width": window.width, "height": window.height,
         },
+        "scale": state().platform.window_scale(&window),
     });
     // Advisory only: a human using the machine at the same time is fine and
     // expected; knowing it helps the model re-read a shared window more often.
@@ -571,6 +588,8 @@ fn screenshot(params: &Params) -> Result<Value, Error> {
             "display_id": display_id,
             "pixel_width": capture.pixel_width,
             "pixel_height": capture.pixel_height,
+            "scale": capture.scale,
+            "coordinate_space": "display-screenshot-pixels",
             "mime_type": "image/png",
             "data": base64(&capture.png),
         }));
@@ -660,14 +679,28 @@ fn click(method: &str, params: &Params) -> Result<Value, Error> {
         effective = effective.with("button", serde_json::json!("right"));
     }
 
-    let (x, y, label) = resolve_target(&effective, &window, scale_for(&window))?;
+    let (mut x, mut y, label) = resolve_target(&effective, &window, scale_for(&window))?;
     // If the target is an element token, make sure it is actually in view: an
     // element in the tree can be scrolled out of its container, and clicking its
     // stored frame would then land on whatever is at those coordinates instead.
+    // After scrolling, the element's frame on screen may have moved, so the live
+    // frame is read back and used for the click rather than the pre-scroll one.
     if let Some(token) = effective.string("element_token") {
         if !token.is_empty() {
-            if let Some(element) = state().snapshots.resolve(&token, Some(window.pid), Some(window.window_id)) {
-                let _ = state().platform.scroll_to_visible(window_id, element.index);
+            if let Some((element, depth)) = state()
+                .snapshots
+                .resolve_in(&token, Some(window.pid), Some(window.window_id))
+            {
+                if state().platform.scroll_to_visible(window_id, element.index).unwrap_or(false) {
+                    if let Ok(live) = state().platform.accessibility(window_id, element.index + 1, depth.max(1)) {
+                        if let Some(scrolled) = live.iter().find(|candidate| candidate.index == element.index) {
+                            if scrolled.width > 0.0 && scrolled.height > 0.0 {
+                                x = scrolled.mid_x();
+                                y = scrolled.mid_y();
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -935,6 +968,12 @@ fn press_key(params: &Params) -> Result<Value, Error> {
 
 fn hold_key(params: &Params) -> Result<Value, Error> {
     let target = resolve_process_target(params)?;
+    let name = target
+        .window
+        .as_ref()
+        .map(|window| window.owner.clone())
+        .unwrap_or_else(|| format!("pid {}", target.pid));
+    state().scopes.assert_allows_pid(target.pid, &name, "this action")?;
     authorize(target.pid, "按住按键")?;
     let chord = chord_from(params)?;
     let down = params.bool("down").unwrap_or(true);
@@ -1033,6 +1072,7 @@ fn perform_action(params: &Params) -> Result<Value, Error> {
     if let Some((_snapshot_id, pid, window_id)) = token_owner(&token) {
         authorize(pid, "操作控件")?;
         if let Some(window) = state().platform.find_window(window_id)? {
+            state().scopes.assert_allows_window(&window, "this action")?;
             state().platform.overlay().show_badge(&window, "Glint 正在操作");
         }
     }
@@ -1050,7 +1090,14 @@ fn perform_action(params: &Params) -> Result<Value, Error> {
     // (the app rebuilt its tree). Re-read the current element at the same index
     // and require the role and label to still match. If it drifted, re-align the
     // token against the live tree, and fail if it truly cannot be found.
-    let live = state().platform.accessibility(window_id, element.index + 1, 64)?;
+    // Walk with the depth cap the snapshot was taken with, so the same element
+    // lands on the same reported index (a different cap can add or drop rows).
+    let depth_cap = state()
+        .snapshots
+        .resolve_in(&token, None, None)
+        .map(|(_, depth)| depth)
+        .unwrap_or(25);
+    let live = state().platform.accessibility(window_id, element.index + 1, depth_cap.max(1))?;
     let current = live.iter().find(|candidate| candidate.index == element.index);
     match current {
         Some(candidate)
@@ -1089,8 +1136,8 @@ fn perform_action(params: &Params) -> Result<Value, Error> {
 
     let reported_window = params
         .int("window_id")
-        .filter(|_| true)
-        .and_then(|window_id| state().platform.find_window(window_id).ok().flatten());
+        .and_then(|window_id| state().platform.find_window(window_id).ok().flatten())
+        .or_else(|| state().platform.find_window(window_id).ok().flatten());
 
     match reported_window {
         Some(window) => {
@@ -1120,6 +1167,7 @@ fn set_value(params: &Params) -> Result<Value, Error> {
     if let Some((_snapshot_id, pid, window_id)) = token_owner(&token) {
         authorize(pid, "写入控件值")?;
         if let Some(window) = state().platform.find_window(window_id)? {
+            state().scopes.assert_allows_window(&window, "this action")?;
             state().platform.overlay().show_badge(&window, "Glint 正在写入");
         }
     }
@@ -1171,7 +1219,7 @@ fn launch_app(params: &Params) -> Result<Value, Error> {
         "name": identity.name,
         "pid": identity.pid,
         "activated": activate,
-        "windows": windows.iter().map(platform::window_to_json).collect::<Vec<_>>(),
+        "windows": windows_json(&windows),
     }))
 }
 
@@ -1322,7 +1370,7 @@ fn scope_set(params: &Params) -> Result<Value, Error> {
         return Ok(serde_json::json!({
             "scoped": true,
             "scope": scope.json(),
-            "windows_in_scope": windows.iter().map(platform::window_to_json).collect::<Vec<_>>(),
+            "windows_in_scope": windows_json(&windows),
         }));
     }
 
@@ -1347,7 +1395,7 @@ fn scope_set(params: &Params) -> Result<Value, Error> {
         return Ok(serde_json::json!({
             "scoped": true,
             "scope": scope.json(),
-            "window": platform::window_to_json(&window),
+            "window": window_json(&window),
         }));
     }
 
@@ -1374,7 +1422,7 @@ fn scope_windows(params: &Params) -> Result<Value, Error> {
     Ok(serde_json::json!({
         "scoped": true,
         "scope": scope.json(),
-        "windows": windows.iter().map(platform::window_to_json).collect::<Vec<_>>(),
+        "windows": windows_json(&windows),
         "count": windows.len(),
         "coordinate_space": "top-left global points",
     }))

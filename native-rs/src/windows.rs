@@ -368,10 +368,34 @@ impl crate::platform::Platform for WindowsPlatform {
         capture_window(hwnd_for(window_id)?, max_dimension)
     }
 
-    fn capture_display(&self, _display_id: u32, max_dimension: Option<u32>)
+    fn capture_display(&self, display_id: u32, max_dimension: Option<u32>)
         -> Result<Capture, Error> {
-        // A display capture is the desktop window's own capture.
-        capture_window(HWND::default(), max_dimension)
+        // A display capture: render the desktop and crop to the display's own
+        // bounds, so display_id picks one monitor instead of the whole virtual
+        // desktop. Falls back to the full desktop if the id is unknown.
+        let full = capture_window(HWND::default(), None)?;
+        let displays = self.list_displays();
+        let Some(entry) = displays.iter().find(|d| d["display_id"].as_u64() == Some(display_id as u64)) else {
+            return Err(Error::not_found(format!("no display with id {display_id}")));
+        };
+        let bounds = &entry["bounds"];
+        let x = bounds["x"].as_f64().unwrap_or(0.0);
+        let y = bounds["y"].as_f64().unwrap_or(0.0);
+        let w = bounds["width"].as_f64().unwrap_or(0.0);
+        let h = bounds["height"].as_f64().unwrap_or(0.0);
+        // `crop` expects coordinates in the captured image; the desktop capture
+        // starts at the virtual-screen origin reported by `screens_union`.
+        let origin = self.screens_union();
+        let ox = origin["x"].as_f64().unwrap_or(0.0);
+        let oy = origin["y"].as_f64().unwrap_or(0.0);
+        let cropped = crop(&full, x - ox, y - oy, x - ox + w, y - oy + h, 0.0)?;
+        if let Some(cap) = max_dimension.filter(|cap| *cap > 0) {
+            let long_edge = cropped.pixel_width.max(cropped.pixel_height);
+            if long_edge > cap {
+                return downscale_capture(&cropped, cap);
+            }
+        }
+        Ok(cropped)
     }
 
     fn crop_region(&self, window_id: i64, x1: f64, y1: f64, x2: f64, y2: f64, padding: f64)
@@ -462,6 +486,75 @@ impl crate::platform::Platform for WindowsPlatform {
             "width": max_x - min_x, "height": max_y - min_y,
             "backing_scale": scale,
         })
+    }
+
+    /// Screenshot pixels per global point for one window.
+    ///
+    /// The process is per-monitor DPI aware, so a capture is 1:1 with physical
+    /// pixels and window bounds/UIA rectangles are physical pixels too: the
+    /// ratio is 1.0 on every display, including mixed-DPI setups.
+    fn window_scale(&self, _window: &Window) -> f64 { 1.0 }
+
+    fn list_displays(&self) -> Vec<serde_json::Value> {
+        use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, MONITORINFO};
+        use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+        let mut out: Vec<serde_json::Value> = Vec::new();
+        extern "system" fn visit(
+            monitor: windows::Win32::Graphics::Gdi::HMONITOR,
+            _device: windows::Win32::Graphics::Gdi::HDC,
+            _rect: *mut windows::Win32::Foundation::RECT,
+            data: LPARAM,
+        ) -> BOOL {
+            // SAFETY: the context points to the Vec that outlives EnumDisplayMonitors.
+            let out = unsafe { &mut *(data.0 as *mut Vec<serde_json::Value>) };
+            let mut info = MONITORINFO::default();
+            info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+                let mut scale = 1.0f64;
+                let mut dpi_x: u32 = 96;
+                let mut dpi_y: u32 = 96;
+                if unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }.is_ok()
+                    && dpi_x > 0
+                {
+                    scale = dpi_x as f64 / 96.0;
+                }
+                out.push(serde_json::json!({
+                    "display_id": out.len() as u32,
+                    "main": (info.dwFlags & 1) != 0,
+                    "bounds": {
+                        "x": info.rcMonitor.left,
+                        "y": info.rcMonitor.top,
+                        "width": info.rcMonitor.right - info.rcMonitor.left,
+                        "height": info.rcMonitor.bottom - info.rcMonitor.top,
+                    },
+                    "scale": scale,
+                }));
+            }
+            BOOL(1)
+        }
+        unsafe {
+            let _ = EnumDisplayMonitors(
+                None,
+                None,
+                Some(visit),
+                LPARAM(&mut out as *mut _ as isize),
+            );
+        }
+        out
+    }
+
+    fn scroll_to_visible(&self, window_id: i64, element_index: usize) -> Result<bool, Error> {
+        // UI Automation's ScrollItem pattern brings a virtualized or off-screen
+        // item into view without touching the user's pointer.
+        let element = resolve_element(&self.automation()?, window_id, element_index)?;
+        unsafe {
+            match element.GetCurrentPatternAs::<windows::Win32::UI::Accessibility::IUIAutomationScrollItemPattern>(
+                windows::Win32::UI::Accessibility::UIA_ScrollItemPatternId,
+            ) {
+                Ok(pattern) => Ok(pattern.ScrollIntoView().is_ok()),
+                Err(_) => Ok(false),
+            }
+        }
     }
 
     fn accessibility(&self, window_id: i64, max_elements: usize, max_depth: usize)
@@ -1153,6 +1246,29 @@ fn capture_window(hwnd: HWND, max_dimension: Option<u32>) -> Result<Capture, Err
             scale: 1.0,
         })
     }
+}
+
+/// Downscale a captured RGBA PNG to fit `max_dimension`.
+///
+/// Used for display captures, which have no raw-BGRA path to downscale before
+/// encoding the way `capture_window` does.
+fn downscale_capture(full: &Capture, max_dimension: u32) -> Result<Capture, Error> {
+    let (width, height, rgba) = crate::png::decode_rgba(&full.png)?;
+    // Reorder RGBA to BGRA for the shared area-averaging downscaler, which
+    // expects the capture's BGRA byte order, then re-encode from BGRA.
+    let mut bgra = rgba;
+    for pixel in bgra.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    let (scaled_width, scaled_height, scaled) =
+        downscale_bgra(width, height, &bgra, Some(max_dimension));
+    let png = encode_bgra_png(scaled_width, scaled_height, &scaled);
+    Ok(Capture {
+        png,
+        pixel_width: scaled_width,
+        pixel_height: scaled_height,
+        scale: full.scale,
+    })
 }
 
 /// A minimal PNG encoder for raw BGRA rows.

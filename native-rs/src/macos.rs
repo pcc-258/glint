@@ -1209,6 +1209,65 @@ pub fn session_locked() -> bool {
     }
 }
 
+/// Screenshot pixels per point for one display, by Core Graphics id.
+///
+/// The same ratio `window_scale` computes for windows on that display, so a
+/// display screenshot and a window screenshot agree on what a pixel means.
+pub fn display_scale(display_id: u32) -> Option<f64> {
+    unsafe {
+        let mut displays = vec![0u32; 16];
+        let mut actual: u32 = 0;
+        CGGetActiveDisplayList(16, displays.as_mut_ptr(), &mut actual);
+        for display in displays.iter().take(actual as usize) {
+            if *display != display_id {
+                continue;
+            }
+            let bounds = CGDisplayBounds(*display);
+            let width_px = CGDisplayPixelsWide(*display) as f64;
+            if bounds.width > 0.0 && width_px > 0.0 {
+                return Some((width_px / bounds.width).clamp(1.0, 4.0));
+            }
+        }
+        None
+    }
+}
+
+/// One entry per active display: id, bounds in top-left global points, and
+/// the display's own pixel scale. The id can be passed to `screenshot`'s
+/// `display_id` to capture that whole screen, and to `snapshot`/`actions`'
+/// optional `display_id`? No: actions always name a window. Display-level
+/// addressing is only for screenshots.
+pub fn display_list() -> Vec<serde_json::Value> {
+    unsafe {
+        let mut displays = vec![0u32; 16];
+        let mut actual: u32 = 0;
+        CGGetActiveDisplayList(16, displays.as_mut_ptr(), &mut actual);
+        let main = CGMainDisplayID();
+        displays
+            .iter()
+            .take(actual as usize)
+            .map(|display| {
+                let bounds = CGDisplayBounds(*display);
+                let width_px = CGDisplayPixelsWide(*display) as f64;
+                let scale = if bounds.width > 0.0 && width_px > 0.0 {
+                    width_px / bounds.width
+                } else {
+                    1.0
+                };
+                serde_json::json!({
+                    "display_id": *display,
+                    "main": *display == main,
+                    "bounds": {
+                        "x": bounds.x, "y": bounds.y,
+                        "width": bounds.width, "height": bounds.height,
+                    },
+                    "scale": scale.clamp(1.0, 4.0),
+                })
+            })
+            .collect()
+    }
+}
+
 /// The union of every display, in top-left global points.
 pub fn screens_union() -> serde_json::Value {
     unsafe {
@@ -1822,6 +1881,10 @@ impl crate::platform::Platform for MacPlatform {
     }
 
     fn screens_union(&self) -> serde_json::Value { screens_union() }
+
+    fn window_scale(&self, window: &Window) -> f64 { window_scale(window) }
+
+    fn list_displays(&self) -> Vec<serde_json::Value> { display_list() }
 
     fn accessibility(&self, window_id: i64, max_elements: usize, max_depth: usize)
         -> Result<Vec<Element>, Error> {

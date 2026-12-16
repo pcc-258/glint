@@ -120,6 +120,10 @@ glint_screenshot window_id=123
 glint_script code="snap 123 settle=400; click @12; type @4 \"hello\"; key cmd+s"
 ```
 
+`glint_list_windows` 会给出每个窗口自己的像素 `scale` 以及 `displays` 列表（id、bounds、主屏标记、scale）；
+`glint_screenshot display_id=<id>` 可以整屏截某个显示器。窗口的像素坐标始终按该窗口所在屏幕的比例换算，
+混合缩放的多屏不再受"上一次截了哪个窗口"影响。
+
 优先用**元素 token**：与分辨率无关、后台可用、不怕窗口被遮挡。
 无障碍树为空或不准时（Electron、canvas、游戏）才用截图像素——那是你截图那个窗口的像素，原点左上。
 

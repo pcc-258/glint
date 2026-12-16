@@ -23,6 +23,9 @@ pub struct Snapshot {
     pub window_height: f64,
     pub elements: Vec<Element>,
     pub truncated: bool,
+    /// The depth cap the tree was walked with. A live re-verify must use the
+    /// same cap, or the same element could land on a different reported index.
+    pub max_depth: usize,
     /// The element list of the snapshot this one replaced for the same window.
     ///
     /// Kept so the next read can be rendered as a diff against it, which is what
@@ -104,6 +107,13 @@ impl SnapshotStore {
     /// Resolve `s000007:12` into its element, optionally verifying that the
     /// snapshot belongs to the pid and window the caller is acting on.
     pub fn resolve(&self, token: &str, pid: Option<i32>, window_id: Option<i64>) -> Option<Element> {
+        self.resolve_in(token, pid, window_id).map(|(element, _)| element)
+    }
+
+    /// Like `resolve`, and also reports the depth cap the snapshot was walked
+    /// with, so a live re-verify of the element reproduces the same index.
+    pub fn resolve_in(&self, token: &str, pid: Option<i32>, window_id: Option<i64>)
+        -> Option<(Element, usize)> {
         let (snapshot_id, index) = split_token(token)?;
         let state = self.state.lock().unwrap();
         let snapshot = state.by_id.get(snapshot_id)?;
@@ -117,7 +127,7 @@ impl SnapshotStore {
                 return None;
             }
         }
-        snapshot.find(index).cloned()
+        snapshot.find(index).cloned().map(|element| (element, snapshot.max_depth))
     }
 
     pub fn get(&self, snapshot_id: &str) -> Option<Snapshot> {
@@ -171,6 +181,7 @@ mod tests {
             window_height: 100.0,
             elements: (0..count).map(element).collect(),
             truncated: false,
+            max_depth: 25,
             previous: None,
         }
     }
@@ -194,6 +205,18 @@ mod tests {
         assert_eq!(store.last_invalidated(), vec!["s000001".to_string()]);
         assert!(store.resolve("s000001:2", None, None).is_none());
         assert!(store.resolve("s000002:2", Some(7), Some(42)).is_some());
+    }
+
+    #[test]
+    fn resolve_in_reports_the_snapshot_depth_cap() {
+        let store = SnapshotStore::new();
+        let mut snap = snapshot("s000001", 7, 42, 3);
+        snap.max_depth = 12;
+        store.put(snap);
+        let (element, depth) = store.resolve_in("s000001:1", Some(7), Some(42)).unwrap();
+        assert_eq!(element.index, 1);
+        assert_eq!(depth, 12);
+        assert!(store.resolve_in("s000001:1", Some(7), Some(99)).is_none());
     }
 
     #[test]
